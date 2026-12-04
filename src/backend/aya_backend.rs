@@ -7,7 +7,6 @@ use aya::programs::xdp::{XdpError, XdpLinkId, XdpMode};
 use aya::programs::{ProgramError, Xdp};
 use aya::Ebpf;
 
-use crate::backend::bpf_object;
 use crate::error::{interface, internal, permission, ProbeError};
 use crate::model::{Mode, RING_BUFFER_BYTES};
 
@@ -27,7 +26,11 @@ pub struct AyaBackend {
 
 impl AyaBackend {
     pub fn open(iface: &str, snaplen: u32) -> Result<Self, ProbeError> {
-        let mut ebpf = Ebpf::load(bpf_object()).map_err(map_ebpf_error)?;
+        let mut ebpf = Ebpf::load(::aya::include_bytes_aligned!(concat!(
+            env!("OUT_DIR"),
+            "/xdp_capture.o"
+        )))
+        .map_err(map_ebpf_error)?;
 
         {
             let map = ebpf

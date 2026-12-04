@@ -8,7 +8,6 @@ use libbpf_rs::{
     ErrorKind, MapCore, MapFlags, Object, ObjectBuilder, RingBufferBuilder, Xdp, XdpFlags,
 };
 
-use crate::backend::bpf_object;
 use crate::capture::{
     check_interface, check_kernel, count_reached, install_signal_handlers, monotonic_timestamp_ns,
     prepare, print_capture_summary, print_startup, require_root, stop_requested,
@@ -48,7 +47,10 @@ pub fn run(args: CaptureArgs) -> Result<(), ProbeError> {
 
     let mut builder = ObjectBuilder::default();
     let open = builder
-        .open_memory(bpf_object())
+        .open_memory(::aya::include_bytes_aligned!(concat!(
+            env!("OUT_DIR"),
+            "/xdp_capture.o"
+        )))
         .map_err(|error| map_libbpf_error("open BPF object", error))?;
     let object = open
         .load()
