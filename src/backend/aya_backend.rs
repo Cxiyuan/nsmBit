@@ -206,9 +206,9 @@ fn map_ebpf_error(error: EbpfError) -> ProbeError {
         // object (ELF, BTF, sections, relocations). A failure here means the
         // artifact or this crate is broken, not that the platform lacks XDP
         // support, so it must never be reported as `unsupported`.
-        EbpfError::ParseError(error) => internal(format!(
-            "failed to parse the embedded eBPF object: {error}"
-        )),
+        EbpfError::ParseError(error) => {
+            internal(format!("failed to parse the embedded eBPF object: {error}"))
+        }
         EbpfError::BtfError(error) => internal(format!(
             "failed to parse BTF in the embedded eBPF object: {error}"
         )),
@@ -247,7 +247,9 @@ fn map_map_error(error: &MapError) -> ProbeError {
         // Any other map error is structural: the object's map definition or
         // metadata is invalid. That is an artifact defect, not a platform
         // limitation.
-        _ => internal(format!("the embedded eBPF object has an invalid map definition: {error}")),
+        _ => internal(format!(
+            "the embedded eBPF object has an invalid map definition: {error}"
+        )),
     }
 }
 
@@ -282,9 +284,9 @@ fn map_program_load_error(error: ProgramError) -> ProbeError {
             }
         }
         ProgramError::MapError(error) => map_map_error(error),
-        ProgramError::Btf(error) => internal(format!(
-            "failed to load BTF for `xdp_capture`: {error}"
-        )),
+        ProgramError::Btf(error) => {
+            internal(format!("failed to load BTF for `xdp_capture`: {error}"))
+        }
         _ => interface(format!("failed to load `xdp_capture`: {error}")),
     }
 }
