@@ -85,12 +85,12 @@ static __attribute__((always_inline)) void count_drop(void) {
 
 SEC("xdp")
 int xdp_capture(struct xdp_md_min *ctx) {
-    void *data = (void *)(unsigned long)ctx->data;
-    void *data_end = (void *)(unsigned long)ctx->data_end;
+    unsigned char *data = (unsigned char *)(unsigned long)ctx->data;
+    unsigned char *data_end = (unsigned char *)(unsigned long)ctx->data_end;
     if (data_end <= data)
         return XDP_PASS;
 
-    __u32 pkt_len = (__u32)((unsigned char *)data_end - (unsigned char *)data);
+    __u32 pkt_len = (__u32)(data_end - data);
 
     __u32 key = 0;
     __u32 snaplen = DEFAULT_SNAPLEN;
