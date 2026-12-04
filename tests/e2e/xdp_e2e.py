@@ -12,12 +12,43 @@ Scenarios:
              the peer still receives all 1000 (XDP_PASS).
   vlan       one 802.1Q frame: the tag must survive into the pcapng.
   jumbo      one ~9000-byte frame with MTU 9000: must be captured intact.
-  promisc    a frame addressed to a foreign MAC: captured with promisc on,
-             must NOT be captured with --no-promisc.
+  promisc    cloud acceptance for promiscuous mode (D-008 / user decision A):
+             a frame addressed to a foreign MAC is captured with the default
+             promisc on; interface flags are restored after exit; --no-promisc
+             truthfully reports promisc=off. Linux veth runs XDP before the
+             destination-MAC filter, so the same frame may still reach XDP
+             with promisc off; that platform behavior is asserted for
+             consistency and recorded, not judged as the real-NIC negative.
   selfcheck  the self-check JSON is complete and truthful; promisc restored.
+  promisc-real-hw
+             manual-only negative assertion on a real NIC: with promisc off, a
+             foreign-MAC frame must NOT be captured. Requires
+             NSMBIT_REAL_HW=1 plus --real-hw-iface/--real-hw-inject-iface and
+             is never selected by cloud CI. Status: 未验证（缺实机入口） /
+             unverified (missing real hardware entry; D-008).
 
 There is no skip path. A scenario that cannot run on the platform fails the
-job and leaves its logs, pcapng and JSON in the artifacts directory.
+job and leaves its logs, pcapng and JSON in the artifacts directory. The cloud
+`promisc` scenario deliberately does not assert the real-NIC negative result;
+that assertion lives in `promisc-real-hw` and is marked unverified until it is
+run on real hardware.
+
+Promisc platform acceptance matrix (D-008; user decision A, 2026-12-05):
+  GitHub-hosted KVM/veth:
+    - verified by scenario_promisc: default promisc capture works, the
+      promisc=off startup line is truthful, and original interface flags are
+      restored after exit;
+    - verified by scenario_selfcheck: `selfcheck` reports promisc and xdp_mode
+      truthfully and restores promisc;
+    - foreign-MAC delivery with promisc off is recorded as veth behavior
+      (XDP runs before the MAC filter); it is not a product pass/fail.
+  Real NIC (physical / VM with a MAC-filtering NIC):
+    - negative assertion implemented in scenario_promisc_real_hw, manual-only;
+    - status: 未验证（缺实机入口） / unverified (missing real hardware entry).
+      Do not report it as passed or as "already adapted" until it runs on
+      real hardware.
+  Other platforms (ESXi / real KVM / cloud host / 1G mirror port):
+    - unverified (missing real hardware entry; see D-006/D-007).
 """
 
 import argparse
@@ -56,6 +87,10 @@ UDP_FRAME_LEN = 14 + 20 + 8 + UDP_PAYLOAD_LEN
 
 VLAN_ETHERTYPE = 0x88B5
 MARKER = b"NSMB"
+
+# Manual real-hardware switch. Cloud CI must leave this unset; the
+# promisc-real-hw scenario refuses to run without it (D-008).
+REAL_HW_ENV = "NSMBIT_REAL_HW"
 
 
 class Failure(Exception):
@@ -144,6 +179,61 @@ def ethernet_frame(destination, source, ethertype, payload, vlan_tci=None):
     return frame
 
 
+def promisc_enabled(iface):
+    """Return True when IFF_PROMISC is set, parsed from the ip link flags."""
+    output = run(["ip", "-o", "link", "show", iface]).stdout
+    match = re.search(r"<([^>]*)>", output)
+    check(
+        match is not None,
+        "could not parse the link flags of {} from: {}".format(iface, output),
+    )
+    return "PROMISC" in match.group(1).split(",")
+
+
+def sysfs_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read().strip()
+    except FileNotFoundError:
+        return None
+
+
+def interface_mac(iface):
+    address = sysfs_text("/sys/class/net/{}/address".format(iface))
+    check(
+        address is not None and len(address.split(":")) == 6,
+        "could not read a MAC address for {}".format(iface),
+    )
+    return address
+
+
+def ensure_real_nic(iface, role):
+    """Fail closed when a manual real-hardware run points at a virtual NIC."""
+    check(
+        os.path.isdir("/sys/class/net/{}".format(iface)),
+        "{} interface {!r} does not exist".format(role, iface),
+    )
+    driver_link = "/sys/class/net/{}/driver".format(iface)
+    check(
+        os.path.islink(driver_link),
+        "{} interface {!r} has no {}; a real NIC is required for "
+        "promisc-real-hw (D-008)".format(role, iface, driver_link),
+    )
+    driver = os.path.basename(os.readlink(driver_link))
+    check(
+        driver != "veth",
+        "{} interface {!r} uses driver veth; promisc-real-hw is the real-NIC "
+        "negative assertion and must not be pointed at the cloud veth "
+        "topology".format(role, iface),
+    )
+    check(
+        os.path.isdir("/sys/class/net/{}/device".format(iface)),
+        "{} interface {!r} has no /sys/class/net/{}/device; a real NIC is "
+        "required for promisc-real-hw (D-008)".format(role, iface, iface),
+    )
+    return driver
+
+
 def parse_udp_frame(frame):
     if len(frame) < 14 or frame[12:14] != b"\x08\x00":
         return None
@@ -172,6 +262,11 @@ class Context:
         self.artifacts = os.path.abspath(args.artifacts)
         self.os_label = args.os_label
         self.suffix = "{:04x}".format(os.getpid() & 0xFFFF)
+        self.real_hw_iface = args.real_hw_iface
+        self.real_hw_inject_iface = args.real_hw_inject_iface
+        self.real_hw_timeout = args.real_hw_timeout
+        self.real_hw_interval = args.real_hw_interval
+        self.real_hw_frames = args.real_hw_frames
 
     def art(self, name):
         return os.path.join(self.artifacts, name)
@@ -980,10 +1075,34 @@ def scenario_jumbo(context):
 
 
 def scenario_promisc(context):
+    """Cloud acceptance for promiscuous mode (D-008 / user decision A).
+
+    The GitHub-hosted runner is a KVM guest with veth pairs. Linux veth runs
+    XDP before the destination-MAC filter, so a foreign-MAC frame can reach
+    XDP even when IFF_PROMISC is off. The cloud criterion is therefore:
+
+      1. default promisc on: the foreign-MAC frame is captured;
+      2. --no-promisc: the startup line truthfully reports promisc=off;
+      3. the interface flags are restored to their original state after exit;
+      4. if veth still delivers the foreign frame to XDP with promisc off, the
+         captured bytes must be the exact frame sent, and the observed
+         behavior is recorded in results.json. It is not reported as a pass
+         for real-NIC MAC filtering.
+
+    The real-NIC negative assertion (zero foreign-MAC frames with promisc off)
+    lives in scenario_promisc_real_hw behind NSMBIT_REAL_HW=1 and is
+    unverified until real hardware is available. This is an acceptance-scope
+    adjustment recorded in D-008, not a weakened assertion.
+    """
     topology = VethTopology(context, "p1", mtu=1500)
     capture = None
     try:
         topology.create()
+        check(
+            not promisc_enabled(topology.host_if),
+            "fresh veth {} unexpectedly starts with PROMISC; the restore check "
+            "would not prove anything".format(topology.host_if),
+        )
 
         payload = b"NSMBFOREIGN" + bytes(index & 0xFF for index in range(50))
         frame = ethernet_frame(FOREIGN_MAC, NS_MAC, VLAN_ETHERTYPE, payload)
@@ -1013,8 +1132,18 @@ def scenario_promisc(context):
         fields = parse_fields(startup)
         mode = fields.get("mode")
         check(
+            mode in ("native", "generic"),
+            "promisc-on capture reported XDP mode {!r}, expected native or "
+            "generic: {}".format(mode, startup),
+        )
+        check(
             fields.get("promisc") == "on",
             "promisc-on capture did not enable promisc: {}".format(startup),
+        )
+        check(
+            promisc_enabled(topology.host_if),
+            "promisc-on startup reports promisc=on but IFF_PROMISC is not set "
+            "on {}".format(topology.host_if),
         )
         send_raw_in_namespace(context, topology, frame_path)
         code = capture.wait(60)
@@ -1046,17 +1175,18 @@ def scenario_promisc(context):
             "promisc-on captured a different frame than the one sent",
         )
 
-        # A normal exit must restore the original interface flags.
-        link_output = run(["ip", "-o", "link", "show", topology.host_if]).stdout
+        # A normal exit must restore the original interface flags (fresh veth:
+        # promisc off).
         check(
-            "PROMISC" not in link_output.upper(),
-            "promisc was not restored after a normal capture exit: {}".format(
-                link_output.strip()
+            not promisc_enabled(topology.host_if),
+            "promisc was not restored after a normal capture exit on {}".format(
+                topology.host_if
             ),
         )
 
-        # Case 2: --no-promisc must not capture a foreign-MAC frame. This is
-        # a hard assertion; the script has no skip path.
+        # Case 2: --no-promisc must truthfully report promisc=off. The cloud
+        # criterion stops there: veth has no destination-MAC filter before XDP,
+        # so whether the frame reaches XDP is platform behavior to record.
         output_off = context.art("promisc-off.pcapng")
         capture = CaptureProcess(
             context,
@@ -1081,6 +1211,10 @@ def scenario_promisc(context):
             fields.get("promisc") == "off",
             "--no-promisc capture did not report promisc=off: {}".format(startup),
         )
+        check(
+            not promisc_enabled(topology.host_if),
+            "--no-promisc startup set IFF_PROMISC on {}".format(topology.host_if),
+        )
         send_raw_in_namespace(context, topology, frame_path)
         code = capture.wait(30)
         log = capture.log()
@@ -1090,38 +1224,329 @@ def scenario_promisc(context):
         )
         summary = summary_from_log(log)
         check(summary is not None, "promisc-off capture has no summary:\n{}".format(log))
+        check(
+            summary.get("reason") in ("count", "timeout"),
+            "promisc-off capture stopped for reason {!r}, expected count or "
+            "timeout:\n{}".format(summary.get("reason"), log),
+        )
         try:
             info = parse_pcapng(output_off)
         except PcapNgError as error:
             raise Failure("promisc-off pcapng is invalid: {}".format(error))
         captured_off = len(info["packets"])
-        if captured_off != 0:
-            raise Failure(
-                "promisc-off still captured {} foreign-MAC frame(s) (mode={}). "
-                "Linux veth does not filter by destination MAC before XDP, so the "
-                "GitHub-hosted runner cannot validate the negative promisc assertion. "
-                "This must be treated as a platform limitation (evidence: {}); it is "
-                "not skipped and not reported as a pass.".format(
-                    captured_off, mode, output_off
-                )
-            )
         check(
-            summary.get("packets") == "0",
-            "promisc-off summary reports {} packets, expected 0:\n{}".format(
-                summary.get("packets"), log
-            ),
+            captured_off <= 1,
+            "promisc-off capture contains {} packets, but only one foreign-MAC "
+            "frame was sent".format(captured_off),
+        )
+        check(
+            summary.get("packets") == str(captured_off),
+            "promisc-off summary reports {} packets but the pcapng contains "
+            "{}:\n{}".format(summary.get("packets"), captured_off, log),
+        )
+        if captured_off == 1:
+            packet = info["packets"][0]
+            check(
+                packet["data"] == frame,
+                "promisc-off captured a different frame than the foreign-MAC "
+                "frame sent",
+            )
+            check(
+                packet["captured_len"] == len(frame)
+                and packet["original_len"] == len(frame),
+                "promisc-off captured_len/original_len do not match the frame "
+                "length {}".format(len(frame)),
+            )
+            veth_behavior = "captured_after_xdp_before_mac_filter"
+            print(
+                "[INFO] promisc: veth delivered the foreign-MAC frame to XDP "
+                "with promisc=off (mode={}). Linux veth runs XDP before the "
+                "destination-MAC filter, so this is the documented veth "
+                "behavior, not a real-NIC negative result. Real-NIC negative "
+                "assertion: unverified (missing real hardware entry; D-008).".format(
+                    mode
+                ),
+                flush=True,
+            )
+        else:
+            veth_behavior = "not_delivered_to_xdp"
+            print(
+                "[INFO] promisc: veth did not deliver the foreign-MAC frame to "
+                "XDP with promisc=off. The cloud criterion only requires the "
+                "promisc flag to be truthful; the real-NIC negative assertion "
+                "remains unverified (missing real hardware entry; D-008).",
+                flush=True,
+            )
+
+        check(
+            not promisc_enabled(topology.host_if),
+            "promisc was not restored after the --no-promisc capture exit on "
+            "{}".format(topology.host_if),
         )
 
         return {
             "mode": mode,
             "promisc_on_captured": 1,
-            "promisc_off_captured": 0,
+            "promisc_off_observed_captured": captured_off,
+            "veth_behavior": veth_behavior,
             "flags_restored": True,
+            "promisc_off_is_a_product_assertion": False,
+            "real_nic_negative_assertion": (
+                "未验证（缺实机入口）; unverified (missing real hardware "
+                "entry; D-008)"
+            ),
         }
     finally:
         if capture is not None:
             capture.stop()
         topology.destroy()
+
+
+def scenario_promisc_real_hw(context):
+    """Manual real-NIC negative assertion (D-008; unverified in cloud CI).
+
+    Setup requirements (manual, outside GitHub-hosted runners):
+      - a real capture NIC on an isolated L2 segment or mirror port;
+      - a second real NIC on the same L2 segment for injection;
+      - both NICs must not be veth; the capture NIC must start with promisc off.
+
+    Run as root with the explicit switch, for example:
+      sudo --preserve-env=PATH,NSMBIT_REAL_HW NSMBIT_REAL_HW=1 \
+        python3 tests/e2e/xdp_e2e.py \
+        --probe target/debug/nsmbit-probe --probe-style subcommand \
+        --artifacts artifacts-promisc-real \
+        --scenario promisc-real-hw \
+        --real-hw-iface eth1 --real-hw-inject-iface eth2
+
+    With promisc on, at least one injected foreign-MAC frame must be captured
+    (positive control, also proves the L2 path). With --no-promisc, zero
+    injected foreign-MAC frames may be captured (the negative assertion).
+    """
+    check(
+        os.environ.get(REAL_HW_ENV) == "1",
+        "promisc-real-hw is manual-only and must not run in cloud CI; set "
+        "{} = 1 and provide --real-hw-iface/--real-hw-inject-iface on a real "
+        "NIC (D-008)".format(REAL_HW_ENV),
+    )
+    check(
+        bool(context.real_hw_iface) and bool(context.real_hw_inject_iface),
+        "promisc-real-hw requires --real-hw-iface (capture NIC) and "
+        "--real-hw-inject-iface (peer NIC on the same L2 segment)",
+    )
+    check(
+        context.real_hw_timeout > 0,
+        "--real-hw-timeout must be greater than zero",
+    )
+    check(
+        context.real_hw_frames > 0,
+        "--real-hw-frames must be greater than zero",
+    )
+    check(
+        context.real_hw_interval >= 0,
+        "--real-hw-interval must not be negative",
+    )
+    check(
+        context.real_hw_frames * context.real_hw_interval
+        < context.real_hw_timeout,
+        "test configuration would send frames after the capture exits: "
+        "{} frames * {:.3f}s must be shorter than the {:.3f}s timeout".format(
+            context.real_hw_frames,
+            context.real_hw_interval,
+            context.real_hw_timeout,
+        ),
+    )
+
+    capture_driver = ensure_real_nic(context.real_hw_iface, "capture")
+    inject_driver = ensure_real_nic(context.real_hw_inject_iface, "inject")
+    source_mac = interface_mac(context.real_hw_inject_iface)
+    check(
+        not promisc_enabled(context.real_hw_iface),
+        "promisc-real-hw requires the capture interface to start with promisc "
+        "off; turn it off explicitly before the run so the negative assertion "
+        "is meaningful",
+    )
+
+    frame_paths = []
+    frames = []
+    for sequence in range(context.real_hw_frames):
+        payload = (
+            b"NSMBREAL"
+            + struct.pack(">I", sequence)
+            + bytes(index & 0xFF for index in range(48))
+        )
+        frame = ethernet_frame(FOREIGN_MAC, source_mac, VLAN_ETHERTYPE, payload)
+        frame_path = context.art(
+            "promisc-real-hw-{:04d}.frame.bin".format(sequence)
+        )
+        write_bytes(frame_path, frame)
+        frame_paths.append(frame_path)
+        frames.append(frame)
+    frame_set = set(frames)
+
+    def is_injected(frame):
+        """Match an injected frame, tolerating one 802.1Q tag from the L2 path."""
+        if frame in frame_set:
+            return True
+        if len(frame) >= 18 and frame[12:14] == b"\x81\x00":
+            return frame[:12] + frame[16:] in frame_set
+        return False
+
+    def run_capture(tag, promisc):
+        output = context.art("promisc-real-hw-{}.pcapng".format(tag))
+        arguments = [
+            "--iface",
+            context.real_hw_iface,
+            "--output",
+            output,
+            "--timeout",
+            "{:.1f}".format(context.real_hw_timeout),
+            "--snaplen",
+            "128",
+        ]
+        if not promisc:
+            arguments.append("--no-promisc")
+        capture = CaptureProcess(
+            context, arguments, context.art("promisc-real-hw-{}.log".format(tag))
+        )
+        try:
+            startup = capture.wait_startup(30)
+            fields = parse_fields(startup)
+            check(
+                fields.get("promisc") == ("on" if promisc else "off"),
+                "promisc-real-hw {} capture reported promisc={!r}, expected "
+                "{!r}: {}".format(
+                    tag,
+                    fields.get("promisc"),
+                    "on" if promisc else "off",
+                    startup,
+                ),
+            )
+            check(
+                fields.get("mode") in ("native", "generic"),
+                "promisc-real-hw {} capture reported XDP mode {!r}, expected "
+                "native or generic: {}".format(tag, fields.get("mode"), startup),
+            )
+            observed_promisc = promisc_enabled(context.real_hw_iface)
+            check(
+                observed_promisc == promisc,
+                "promisc-real-hw {} reports promisc={} but IFF_PROMISC is {} "
+                "on {}".format(
+                    tag,
+                    "on" if promisc else "off",
+                    "set" if observed_promisc else "clear",
+                    context.real_hw_iface,
+                ),
+            )
+            send_started = time.monotonic()
+            for frame_path in frame_paths:
+                run(
+                    [
+                        sys.executable,
+                        NET_HELPER,
+                        "send-raw",
+                        "--iface",
+                        context.real_hw_inject_iface,
+                        "--frame-file",
+                        frame_path,
+                    ]
+                )
+                if context.real_hw_interval:
+                    time.sleep(context.real_hw_interval)
+            send_elapsed = time.monotonic() - send_started
+            check(
+                send_elapsed < context.real_hw_timeout,
+                "promisc-real-hw {} injected frames for {:.2f}s, which is not "
+                "shorter than the {:.2f}s capture timeout; increase "
+                "--real-hw-timeout so every frame is sent while the capture "
+                "is running".format(
+                    tag, send_elapsed, context.real_hw_timeout
+                ),
+            )
+            code = capture.wait(context.real_hw_timeout + 30)
+            log = capture.log()
+            check(
+                code == 0,
+                "promisc-real-hw {} capture exited with code {}:\n{}".format(
+                    tag, code, log
+                ),
+            )
+            summary = summary_from_log(log)
+            check(
+                summary is not None,
+                "promisc-real-hw {} capture has no summary:\n{}".format(tag, log),
+            )
+            check(
+                summary.get("reason") == "timeout",
+                "promisc-real-hw {} capture stopped for reason {!r}, expected "
+                "timeout:\n{}".format(tag, summary.get("reason"), log),
+            )
+            try:
+                info = parse_pcapng(output)
+            except PcapNgError as error:
+                raise Failure(
+                    "promisc-real-hw {} pcapng is invalid: {}".format(tag, error)
+                )
+            check(
+                summary.get("packets") == str(len(info["packets"])),
+                "promisc-real-hw {} summary reports {} packets but the pcapng "
+                "contains {}:\n{}".format(
+                    tag,
+                    summary.get("packets"),
+                    len(info["packets"]),
+                    log,
+                ),
+            )
+            matched = [
+                packet["data"]
+                for packet in info["packets"]
+                if is_injected(packet["data"])
+            ]
+            return {
+                "tag": tag,
+                "mode": fields.get("mode"),
+                "sent": len(frames),
+                "captured_packets": len(info["packets"]),
+                "matched_frames": len(matched),
+                "drops": summary.get("drops"),
+                "pcapng": output,
+            }
+        finally:
+            capture.stop()
+
+    positive = run_capture("on", promisc=True)
+    check(
+        positive["matched_frames"] >= 1,
+        "promisc-real-hw positive control failed: promisc on captured none of "
+        "the {} injected foreign-MAC frames. Verify the L2 path/port mirroring "
+        "and that the inject NIC is on the same segment".format(len(frames)),
+    )
+    check(
+        not promisc_enabled(context.real_hw_iface),
+        "promisc was not restored to off after the positive-control capture",
+    )
+
+    negative = run_capture("off", promisc=False)
+    check(
+        negative["matched_frames"] == 0,
+        "real-NIC negative assertion failed: promisc off captured {} of {} "
+        "foreign-MAC frame(s). A real NIC is expected to filter by "
+        "destination MAC before XDP; this must be investigated, not "
+        "reported as passed".format(negative["matched_frames"], len(frames)),
+    )
+    check(
+        not promisc_enabled(context.real_hw_iface),
+        "promisc state changed after the negative capture",
+    )
+
+    return {
+        "capture_iface": context.real_hw_iface,
+        "capture_driver": capture_driver,
+        "inject_iface": context.real_hw_inject_iface,
+        "inject_driver": inject_driver,
+        "positive_control": positive,
+        "negative": negative,
+        "real_nic_negative_assertion": "passed",
+    }
 
 
 def scenario_selfcheck(context):
@@ -1196,6 +1621,11 @@ def scenario_selfcheck(context):
             "selfcheck did not enable and restore promiscuous mode: {!r}".format(
                 promisc
             ),
+        )
+        check(
+            promisc.get("was_enabled_before") is False,
+            "selfcheck reported was_enabled_before={!r} on a fresh veth; the "
+            "truthful value is False".format(promisc.get("was_enabled_before")),
         )
 
         vlan = report.get("vlan_offload", {})
@@ -1276,6 +1706,7 @@ SCENARIOS = {
     "vlan": scenario_vlan,
     "jumbo": scenario_jumbo,
     "promisc": scenario_promisc,
+    "promisc-real-hw": scenario_promisc_real_hw,
     "selfcheck": scenario_selfcheck,
 }
 
@@ -1313,6 +1744,38 @@ def build_parser():
         default=platform.platform(),
         help="label recorded in summary.json",
     )
+    parser.add_argument(
+        "--real-hw-iface",
+        help=(
+            "existing real capture NIC for the manual promisc-real-hw "
+            "scenario; never used by cloud CI"
+        ),
+    )
+    parser.add_argument(
+        "--real-hw-inject-iface",
+        help=(
+            "existing real peer NIC on the same L2 segment for the manual "
+            "promisc-real-hw scenario; never used by cloud CI"
+        ),
+    )
+    parser.add_argument(
+        "--real-hw-timeout",
+        type=float,
+        default=10.0,
+        help="capture duration for each manual promisc-real-hw run",
+    )
+    parser.add_argument(
+        "--real-hw-interval",
+        type=float,
+        default=0.1,
+        help="delay between injected frames in promisc-real-hw",
+    )
+    parser.add_argument(
+        "--real-hw-frames",
+        type=int,
+        default=20,
+        help="number of foreign-MAC frames injected in promisc-real-hw",
+    )
     return parser
 
 
@@ -1328,6 +1791,9 @@ def main():
         )
         return 2
 
+    # promisc-real-hw is deliberately not in the default list: it is the
+    # manual real-NIC negative assertion behind NSMBIT_REAL_HW=1 (D-008) and
+    # must not be reported as a cloud result.
     scenarios = args.scenarios or ["capture", "vlan", "jumbo", "selfcheck", "promisc"]
     os.makedirs(args.artifacts, exist_ok=True)
     context = Context(args)
