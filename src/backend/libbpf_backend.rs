@@ -150,30 +150,29 @@ pub fn run(args: CaptureArgs) -> Result<(), ProbeError> {
         return Err(error);
     }
 
-    let kernel_drops = match read_drops(&drops_map) {
+    let drops_result = read_drops(&drops_map);
+
+    // Persist the capture before detaching or reporting drop-counter errors.
+    if let Err(error) = writer.finish() {
+        restore_promisc(promisc);
+        return Err(error);
+    }
+
+    let kernel_drops = match drops_result {
         Ok(drops) => drops,
         Err(error) => {
-            cleanup(detacher, promisc, writer);
+            if let Err(detach_error) = detacher.detach() {
+                eprintln!(
+                    "warning: failed to detach XDP after drop-counter error: {detach_error}"
+                );
+            }
+            restore_promisc(promisc);
             return Err(error);
         }
     };
 
     if let Err(error) = detacher.detach() {
-        if let Some(guard) = promisc {
-            if let Err(cleanup_error) = guard.restore() {
-                eprintln!("warning: failed to restore promisc: {cleanup_error}");
-            }
-        }
-        writer.abort();
-        return Err(error);
-    }
-
-    if let Err(error) = writer.finish() {
-        if let Some(guard) = promisc {
-            if let Err(cleanup_error) = guard.restore() {
-                eprintln!("warning: failed to restore promisc: {cleanup_error}");
-            }
-        }
+        restore_promisc(promisc);
         return Err(error);
     }
 
@@ -278,6 +277,14 @@ fn read_drops(map: &libbpf_rs::Map<'_>) -> Result<u64, ProbeError> {
         total = total.saturating_add(u64::from_ne_bytes(bytes));
     }
     Ok(total)
+}
+
+fn restore_promisc(promisc: Option<PromiscGuard>) {
+    if let Some(guard) = promisc {
+        if let Err(error) = guard.restore() {
+            eprintln!("warning: failed to restore promisc: {error}");
+        }
+    }
 }
 
 fn cleanup(detacher: XdpDetacher, promisc: Option<PromiscGuard>, writer: PcapNgWriter) {

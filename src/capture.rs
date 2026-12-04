@@ -332,10 +332,13 @@ fn finalize(
 ) -> Result<(), ProbeError> {
     match loop_result {
         Ok((written, user_drops, reason)) => {
-            let kernel_drops = drops_result?;
-            finish_result?;
+            // Persist the capture first: a drop-counter or detach failure must
+            // not throw away packets the userspace program already copied.
+            let drops_result = drops_result;
+            let detach_result = finish_result;
             writer.finish()?;
 
+            let kernel_drops = drops_result?;
             print_capture_summary(
                 backend,
                 mode,
@@ -345,6 +348,8 @@ fn finalize(
                 user_drops,
                 &config.output,
             );
+
+            detach_result?;
 
             // The capture data is safely on disk; a failed promisc restore is
             // still reported as a failure so the operator can fix the NIC.
