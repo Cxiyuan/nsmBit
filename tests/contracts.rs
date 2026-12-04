@@ -38,11 +38,19 @@ fn encode_record(ts_ns: u64, cap_len: u32, orig_len: u32, payload: &[u8]) -> Vec
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().expect("two bytes are available"))
+    u16::from_le_bytes(
+        bytes[offset..offset + 2]
+            .try_into()
+            .expect("two bytes are available"),
+    )
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four bytes are available"))
+    u32::from_le_bytes(
+        bytes[offset..offset + 4]
+            .try_into()
+            .expect("four bytes are available"),
+    )
 }
 
 /// Parses pcapng blocks without using the crate's writer internals, so the
@@ -52,18 +60,31 @@ fn parse_blocks(bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
     let mut offset = 0usize;
 
     while offset < bytes.len() {
-        assert!(bytes.len() - offset >= 12, "pcapng block header is truncated");
+        assert!(
+            bytes.len() - offset >= 12,
+            "pcapng block header is truncated"
+        );
         let block_type = read_u32(bytes, offset);
         let total_length = read_u32(bytes, offset + 4) as usize;
         assert!(total_length >= 12, "pcapng block is smaller than 12 bytes");
-        assert_eq!(total_length % 4, 0, "pcapng block length must be a multiple of four");
-        assert!(offset + total_length <= bytes.len(), "pcapng block overruns the file");
+        assert_eq!(
+            total_length % 4,
+            0,
+            "pcapng block length must be a multiple of four"
+        );
+        assert!(
+            offset + total_length <= bytes.len(),
+            "pcapng block overruns the file"
+        );
         let trailing_length = read_u32(bytes, offset + total_length - 4) as usize;
         assert_eq!(
             trailing_length, total_length,
             "pcapng block trailer does not match its length"
         );
-        blocks.push((block_type, bytes[offset + 8..offset + total_length - 4].to_vec()));
+        blocks.push((
+            block_type,
+            bytes[offset + 8..offset + total_length - 4].to_vec(),
+        ));
         offset += total_length;
     }
 
@@ -178,7 +199,10 @@ fn pcapng_writer_truncates_to_snaplen_and_keeps_original_length() {
     let epb = &blocks[2].1;
     assert_eq!(read_u32(epb, 12), 64, "capture length must honour snaplen");
     assert_eq!(read_u32(epb, 16), 100, "original length must be preserved");
-    assert!(epb.len() >= 20 + 64, "the EPB must contain the truncated frame");
+    assert!(
+        epb.len() >= 20 + 64,
+        "the EPB must contain the truncated frame"
+    );
     assert_eq!(&epb[20..20 + 64], &frame[..64]);
 
     std::fs::remove_file(&path).expect("temporary pcapng is removed");
@@ -189,13 +213,19 @@ fn pcapng_abort_removes_the_partial_file() {
     let path = temp_path("pcapng-abort");
     let partial = PathBuf::from(format!("{}.partial.{}", path.display(), std::process::id()));
 
-    let writer = PcapNgWriter::create(&path, "nb-test", 9000, "0.1.0")
-        .expect("pcapng file is created");
-    assert!(partial.exists(), "the temporary sibling must exist before the writer finishes");
+    let writer =
+        PcapNgWriter::create(&path, "nb-test", 9000, "0.1.0").expect("pcapng file is created");
+    assert!(
+        partial.exists(),
+        "the temporary sibling must exist before the writer finishes"
+    );
 
     writer.abort();
     assert!(!partial.exists(), "abort must remove the temporary sibling");
-    assert!(!path.exists(), "abort must not publish a half-written pcapng");
+    assert!(
+        !path.exists(),
+        "abort must not publish a half-written pcapng"
+    );
 }
 
 #[test]
@@ -219,9 +249,15 @@ fn cli_accepts_snaplen_bounds_and_rejects_out_of_range() {
 
     let mut below_minimum = base.clone();
     below_minimum.extend_from_slice(&["--snaplen", "63"]);
-    assert!(Cli::try_parse_from(below_minimum).is_err(), "snaplen below 64 must be rejected");
+    assert!(
+        Cli::try_parse_from(below_minimum).is_err(),
+        "snaplen below 64 must be rejected"
+    );
 
     let mut above_maximum = base;
     above_maximum.extend_from_slice(&["--snaplen", "65536"]);
-    assert!(Cli::try_parse_from(above_maximum).is_err(), "snaplen above 65535 must be rejected");
+    assert!(
+        Cli::try_parse_from(above_maximum).is_err(),
+        "snaplen above 65535 must be rejected"
+    );
 }
