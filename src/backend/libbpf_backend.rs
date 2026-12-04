@@ -324,18 +324,21 @@ impl Sink {
             return true;
         };
 
-        let Some(writer) = self.writer.as_mut() else {
-            self.stop = true;
-            self.write_error = Some(internal("pcapng writer is already closed"));
-            return false;
+        let timestamp = monotonic_timestamp_ns(self.offset_ns, record.ts_ns);
+        let write_result = match self.writer.as_mut() {
+            Some(writer) => writer.write_packet(
+                timestamp,
+                record.orig_len.max(record.cap_len),
+                record.payload,
+            ),
+            None => {
+                self.stop = true;
+                self.write_error = Some(internal("pcapng writer is already closed"));
+                return false;
+            }
         };
 
-        let timestamp = monotonic_timestamp_ns(self.offset_ns, record.ts_ns);
-        if let Err(error) = writer.write_packet(
-            timestamp,
-            record.orig_len.max(record.cap_len),
-            record.payload,
-        ) {
+        if let Err(error) = write_result {
             self.stop = true;
             self.write_error = Some(error);
             return false;
