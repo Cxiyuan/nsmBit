@@ -21,6 +21,22 @@ fn ipv4_header_checksum_is_valid() {
 }
 
 #[test]
+fn ipv4_checksum_matches_known_vector() {
+    // Standard IPv4 header example (total length 60, TCP, 172.16.10.99 ->
+    // 172.16.10.12) whose header checksum is 0xb1e6. The checksum field is
+    // zero here because the checksum is computed over the header without it.
+    #[rustfmt::skip]
+    let header: [u8; 20] = [
+        0x45, 0x00, 0x00, 0x3c,
+        0x1c, 0x46, 0x40, 0x00,
+        0x40, 0x06, 0x00, 0x00,
+        0xac, 0x10, 0x0a, 0x63,
+        0xac, 0x10, 0x0a, 0x0c,
+    ];
+    assert_eq!(ipv4_checksum(&header), 0xb1e6);
+}
+
+#[test]
 fn one_thousand_frames_roundtrip_in_order() {
     let payload_len = 64;
     let expected_len = ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN + payload_len;
