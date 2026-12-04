@@ -64,3 +64,250 @@ jobs:
           path: cargo-test.log
           if-no-files-found: warn
           retention-days: 7
+
+  rust-root-format:
+    name: rust-root-format (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install rustfmt
+        run: rustup component add rustfmt
+
+      - name: Check formatting of the root crate
+        run: cargo fmt --all -- --check
+
+  rust-root:
+    name: rust-root (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Show toolchains
+        run: |
+          rustc --version
+          cargo --version
+          clang --version
+          rustup component add rustfmt clippy
+
+      - name: Build probe
+        run: cargo build --all-targets
+
+      - name: Run unit and contract tests
+        run: |
+          set -o pipefail
+          cargo test --all-targets 2>&1 | tee cargo-test-root.log
+
+      - name: Lint with Clippy
+        run: |
+          set -o pipefail
+          cargo clippy --all-targets -- -D warnings 2>&1 | tee clippy-root.log
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-root-logs-${{ matrix.os }}
+          path: |
+            clippy-root.log
+            cargo-test-root.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  rust-root-libbpf:
+    name: rust-root-libbpf (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+        with:
+          libbpf: 'true'
+
+      - name: Show toolchains
+        run: |
+          rustc --version
+          cargo --version
+          clang --version
+          pkg-config --version
+          rustup component add rustfmt clippy
+
+      - name: Build libbpf-rs feature
+        run: cargo build --features poc-libbpf --all-targets
+
+      - name: Run tests with libbpf-rs feature
+        run: |
+          set -o pipefail
+          cargo test --features poc-libbpf --all-targets 2>&1 | tee cargo-test-libbpf.log
+
+      - name: Lint libbpf-rs feature
+        run: |
+          set -o pipefail
+          cargo clippy --features poc-libbpf --all-targets -- -D warnings 2>&1 | tee clippy-libbpf.log
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-root-libbpf-logs-${{ matrix.os }}
+          path: |
+            clippy-libbpf.log
+            cargo-test-libbpf.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  e2e:
+    name: e2e (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build probe
+        run: cargo build --bin nsmbit-probe
+
+      - name: Run veth/netns end-to-end tests
+        run: |
+          set -o pipefail
+          sudo --preserve-env=PATH python3 tests/e2e/xdp_e2e.py \
+            --probe "$PWD/target/debug/nsmbit-probe" \
+            --probe-style subcommand \
+            --artifacts "$PWD/artifacts" \
+            --scenario capture \
+            --scenario vlan \
+            --scenario jumbo \
+            --scenario selfcheck \
+            --os-label "${{ matrix.os }}" 2>&1 | tee "e2e-${{ matrix.os }}.log"
+
+      - name: Upload e2e artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.os }}
+          path: |
+            artifacts/
+            e2e-${{ matrix.os }}.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  e2e-promisc:
+    name: e2e-promisc (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build probe
+        run: cargo build --bin nsmbit-probe
+
+      - name: Run promiscuous-mode filtering test
+        run: |
+          set -o pipefail
+          sudo --preserve-env=PATH python3 tests/e2e/xdp_e2e.py \
+            --probe "$PWD/target/debug/nsmbit-probe" \
+            --probe-style subcommand \
+            --artifacts "$PWD/artifacts" \
+            --scenario promisc \
+            --os-label "ubuntu-24.04-promisc" 2>&1 | tee e2e-promisc.log
+
+      - name: Upload e2e artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-promisc
+          path: |
+            artifacts/
+            e2e-promisc.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  e2e-libbpf:
+    name: e2e-libbpf (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+        with:
+          libbpf: 'true'
+
+      - name: Build libbpf-rs PoC binary
+        run: cargo build --features poc-libbpf --bin poc-libbpf
+
+      - name: Run 1000-packet capture with libbpf-rs backend
+        run: |
+          set -o pipefail
+          sudo --preserve-env=PATH python3 tests/e2e/xdp_e2e.py \
+            --probe "$PWD/target/debug/poc-libbpf" \
+            --probe-style flattened \
+            --artifacts "$PWD/artifacts" \
+            --scenario capture \
+            --os-label "ubuntu-22.04-libbpf" 2>&1 | tee e2e-libbpf.log
+
+      - name: Upload e2e artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-libbpf
+          path: |
+            artifacts/
+            e2e-libbpf.log
+          if-no-files-found: warn
+          retention-days: 7
