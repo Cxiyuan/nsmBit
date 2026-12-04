@@ -73,7 +73,7 @@ struct record_hdr {
         }                                                                     \
         rec->ts_ns = bpf_ktime_get_ns();                                      \
         rec->cap_len = (__u32)(len);                                          \
-        rec->orig_len = pkt_len;                                              \
+        rec->orig_len = (__u32)pkt_len;                                       \
         void *payload =                                                       \
             (void *)((unsigned long)rec + sizeof(struct record_hdr));         \
         long copied = bpf_xdp_load_bytes(ctx, 0, payload, (__u32)(len));      \
@@ -130,13 +130,13 @@ int xdp_capture(struct xdp_md_min *ctx) {
     if (data_end <= data)
         return XDP_PASS;
 
-    __u32 pkt_len = (__u32)(data_end - data);
+    __u64 pkt_len = (__u64)(data_end - data);
 
     __u32 key = 0;
-    __u32 snaplen = DEFAULT_SNAPLEN;
+    __u64 snaplen = DEFAULT_SNAPLEN;
     __u32 *configured = bpf_map_lookup_elem(&config, &key);
     if (configured)
-        snaplen = *configured;
+        snaplen = (__u64)*configured;
     if (snaplen == 0 || snaplen > MAX_CAPTURE_BYTES)
         snaplen = DEFAULT_SNAPLEN;
 
@@ -144,7 +144,9 @@ int xdp_capture(struct xdp_md_min *ctx) {
      * separate 32-bit zero-extension copies for the comparison and the helper
      * argument; the verifier must see the clamp apply to the value that is
      * actually passed to bpf_xdp_load_bytes(). */
-    __u64 cap_len = (__u64)(pkt_len < snaplen ? pkt_len : snaplen);
+    __u64 cap_len = snaplen;
+    if (cap_len > pkt_len)
+        cap_len = pkt_len;
     if (cap_len > MAX_CAPTURE_BYTES)
         cap_len = MAX_CAPTURE_BYTES;
     if (cap_len == 0)
