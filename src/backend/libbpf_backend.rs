@@ -215,7 +215,7 @@ fn attach(object: &Object, ifindex: u32) -> Result<(Mode, XdpDetacher), ProbeErr
             XdpDetacher {
                 fd: detach_fd,
                 ifindex,
-                flags: XdpFlags::DRV_MODE,
+                flags: XdpFlags::DRV_MODE.bits(),
                 armed: true,
             },
         )),
@@ -238,7 +238,7 @@ fn attach(object: &Object, ifindex: u32) -> Result<(Mode, XdpDetacher), ProbeErr
                     XdpDetacher {
                         fd: detach_fd,
                         ifindex,
-                        flags: XdpFlags::SKB_MODE,
+                        flags: XdpFlags::SKB_MODE.bits(),
                         armed: true,
                     },
                 )),
@@ -363,7 +363,10 @@ impl Sink {
 struct XdpDetacher {
     fd: OwnedFd,
     ifindex: i32,
-    flags: XdpFlags,
+    /// Raw `XdpFlags` bits. `XdpFlags` is neither `Copy` nor `Clone`, and a
+    /// field of a type that implements `Drop` cannot be moved out of `self`,
+    /// so the bits are stored and rebuilt for each detach attempt.
+    flags: u32,
     armed: bool,
 }
 
@@ -371,7 +374,8 @@ impl XdpDetacher {
     fn detach(mut self) -> Result<(), ProbeError> {
         {
             let xdp = Xdp::new(self.fd.as_fd());
-            xdp.detach(self.ifindex, self.flags.clone())
+            let flags = XdpFlags::from_bits_retain(self.flags);
+            xdp.detach(self.ifindex, flags)
                 .map_err(|error| map_libbpf_error("detach XDP", error))?;
         }
         self.armed = false;
@@ -383,7 +387,8 @@ impl Drop for XdpDetacher {
     fn drop(&mut self) {
         if self.armed {
             let xdp = Xdp::new(self.fd.as_fd());
-            if let Err(error) = xdp.detach(self.ifindex, self.flags.clone()) {
+            let flags = XdpFlags::from_bits_retain(self.flags);
+            if let Err(error) = xdp.detach(self.ifindex, flags) {
                 eprintln!("warning: failed to detach XDP program: {error}");
             }
         }

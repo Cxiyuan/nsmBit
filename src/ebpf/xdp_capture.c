@@ -28,43 +28,13 @@ typedef unsigned long long __u64;
 #define DEFAULT_SNAPLEN 9000
 #define MAX_CAPTURE_BYTES 65535
 
-/* Fixed reservation buckets for bpf_ringbuf_reserve(). The verifier requires
- * the size argument to be a compile-time constant
- * (ARG_CONST_ALLOC_SIZE_OR_ZERO), so a variable
- * `sizeof(header) + cap_len` reservation is rejected. Reserving one of a few
- * constant buckets and clamping cap_len to it keeps the program loadable while
- * still letting small packets use a small slot, so an 8 MiB ring buffer can
- * absorb a normal burst without spurious drops. The record header carries the
- * real captured length, and the unused tail of the bucket is never read by
- * userspace. */
-#define CAPTURE_BUCKET_SMALL 256
-#define CAPTURE_BUCKET_MEDIUM 1024
-#define CAPTURE_BUCKET_LARGE 4096
-#define CAPTURE_BUCKET_JUMBO 16384
-
-#define SUBMIT_CAPTURE(bucket)                                                \
-    do {                                                                      \
-        struct record_hdr *rec = bpf_ringbuf_reserve(                         \
-            &events, sizeof(struct record_hdr) + (bucket), 0);                \
-        if (!rec) {                                                           \
-            /* The copy is dropped; the original packet is still passed. */   \
-            count_drop();                                                     \
-            return XDP_PASS;                                                  \
-        }                                                                     \
-        rec->ts_ns = bpf_ktime_get_ns();                                      \
-        rec->cap_len = cap_len;                                               \
-        rec->orig_len = pkt_len;                                              \
-        void *payload =                                                       \
-            (void *)((unsigned long)rec + sizeof(struct record_hdr));         \
-        long copied = bpf_xdp_load_bytes(ctx, 0, payload, cap_len);           \
-        if (copied < 0) {                                                     \
-            bpf_ringbuf_discard(rec, 0);                                      \
-            count_drop();                                                     \
-            return XDP_PASS;                                                  \
-        }                                                                     \
-        bpf_ringbuf_submit(rec, 0);                                           \
-        return XDP_PASS;                                                      \
-    } while (0)
+/* bpf_ringbuf_reserve() requires its size argument to be a compile-time
+ * constant (ARG_CONST_ALLOC_SIZE_OR_ZERO). The record length depends on the
+ * runtime snaplen, so this program builds the record in a per-CPU scratch
+ * buffer and hands it to bpf_ringbuf_output() instead. That helper accepts a
+ * bounded variable size, which lets the ring buffer store exactly
+ * `sizeof(header) + cap_len` bytes per packet: small packets use small slots,
+ * so an 8 MiB ring buffer absorbs a normal burst without spurious drops. */
 
 /* Minimal prefix of struct xdp_md from linux/bpf.h. Only data/data_end are
  * accessed; defining it locally keeps the build independent of kernel headers
@@ -103,11 +73,28 @@ struct {
     __type(value, __u64);
 } drops SEC(".maps");
 
+/* Per-CPU staging area for one record. The value is exactly large enough for
+ * the header plus a maximum-size frame, so the verifier can prove that
+ * bpf_xdp_load_bytes() and bpf_ringbuf_output() stay inside it. */
+struct record_buf {
+    struct record_hdr header;
+    unsigned char payload[MAX_CAPTURE_BYTES];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct record_buf);
+} scratch SEC(".maps");
+
 static __u64 (*bpf_ktime_get_ns)(void) = (void *)5;
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
-static void *(*bpf_ringbuf_reserve)(void *ringbuf, __u64 size, __u64 flags) = (void *)131;
-static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)132;
-static void (*bpf_ringbuf_discard)(void *data, __u64 flags) = (void *)133;
+/* BPF_FUNC_ringbuf_output (130) accepts a bounded variable size, unlike
+ * bpf_ringbuf_reserve(). It returns 0 on success and a negative error when the
+ * ring buffer is full. */
+static long (*bpf_ringbuf_output)(void *ringbuf, void *data, __u64 size,
+                                  __u64 flags) = (void *)130;
 /* BPF_FUNC_xdp_load_bytes, available since Linux 5.18. The userspace probe
  * checks the kernel version before attaching and reports a clear error on
  * older kernels instead of pretending the program works. */
@@ -144,15 +131,29 @@ int xdp_capture(struct xdp_md_min *ctx) {
     if (cap_len == 0)
         return XDP_PASS;
 
-    if (cap_len <= CAPTURE_BUCKET_SMALL)
-        SUBMIT_CAPTURE(CAPTURE_BUCKET_SMALL);
-    if (cap_len <= CAPTURE_BUCKET_MEDIUM)
-        SUBMIT_CAPTURE(CAPTURE_BUCKET_MEDIUM);
-    if (cap_len <= CAPTURE_BUCKET_LARGE)
-        SUBMIT_CAPTURE(CAPTURE_BUCKET_LARGE);
-    if (cap_len <= CAPTURE_BUCKET_JUMBO)
-        SUBMIT_CAPTURE(CAPTURE_BUCKET_JUMBO);
-    SUBMIT_CAPTURE(MAX_CAPTURE_BYTES);
+    struct record_buf *record = bpf_map_lookup_elem(&scratch, &key);
+    if (!record) {
+        count_drop();
+        return XDP_PASS;
+    }
+
+    long copied = bpf_xdp_load_bytes(ctx, 0, record->payload, cap_len);
+    if (copied < 0) {
+        /* The copy is dropped; the original packet is still passed. */
+        count_drop();
+        return XDP_PASS;
+    }
+
+    record->header.ts_ns = bpf_ktime_get_ns();
+    record->header.cap_len = cap_len;
+    record->header.orig_len = pkt_len;
+
+    __u64 record_len = (__u64)sizeof(struct record_hdr) + cap_len;
+    if (bpf_ringbuf_output(&events, record, record_len, 0) < 0) {
+        /* Ring buffer full: drop only the copy and keep passing traffic. */
+        count_drop();
+    }
+    return XDP_PASS;
 }
 
 char _license[] SEC("license") = "Dual BSD/GPL";
