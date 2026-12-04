@@ -384,10 +384,12 @@ fn probe_xdp(iface: &str) -> XdpProbe {
             }
         }
         Err(error) => {
-            let mode = if matches!(&error, ProbeError::Permission(_)) {
-                Mode::Unknown
-            } else {
-                Mode::Unsupported
+            let mode = match &error {
+                ProbeError::Permission(_) => Mode::Unknown,
+                ProbeError::Interface(message) if message.contains("already attached") => {
+                    Mode::Unknown
+                }
+                _ => Mode::Unsupported,
             };
             XdpProbe {
                 mode,

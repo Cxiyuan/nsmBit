@@ -59,6 +59,18 @@ pub fn driver_name(iface: &str) -> String {
         }
     }
 
+    // Fall back to ethtool for virtual devices whose sysfs layout has no
+    // `/device/driver` link (for example veth on some kernels).
+    if let Ok(output) = Command::new("ethtool").args(["-i", iface]).output() {
+        if output.status.success() {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if let Some(driver) = line.strip_prefix("driver:") {
+                    return driver.trim().to_string();
+                }
+            }
+        }
+    }
+
     "unknown".to_string()
 }
 

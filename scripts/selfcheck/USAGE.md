@@ -73,7 +73,7 @@ Required fields (values are measured, never fabricated):
 | `promisc` | `true` only if `IFF_PROMISC` was successfully enabled and observed during the check |
 | `mtu` | Interface MTU in bytes, or `null` when unreadable |
 | `vlan_offload` | `{status, rx_vlan_offload, tx_vlan_offload, rx_vlan_filter, tool, reason}` |
-| `snaplen_recommendation` | 9000, the probe default for jumbo-capable mirror ports |
+| `snaplen_recommendation` | Recommended snaplen: `max(MTU + 18, 9000)` capped at 65535, so one VLAN-tagged full frame fits |
 | `ring_buffer` | `{size_bytes, backend, created, drops_on_full}` |
 
 Supporting detail: `iface_index`, `kernel_details`, `distro_details`,

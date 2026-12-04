@@ -22,7 +22,7 @@ fn main() {
     let clang = env::var("CLANG").unwrap_or_else(|_| "clang".to_string());
 
     let output = Command::new(&clang)
-        .args(["-O2", "-g", "-target", "bpf", "-Wall", "-c"])
+        .args(["-O2", "-g", "-target", "bpfel", "-Wall", "-c"])
         .arg(source)
         .arg("-o")
         .arg(&object)

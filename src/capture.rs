@@ -182,8 +182,10 @@ pub(crate) fn print_startup(
     ring_buffer_bytes: u32,
     promisc: bool,
 ) {
+    let kernel = sysinfo::kernel_info().release;
     println!(
-        "backend={backend} mode={} interface={} ifindex={} snaplen={} ring_buffer_bytes={} promisc={}",
+        "backend={backend} mode={} interface={} ifindex={} kernel={kernel} snaplen={} \
+         ring_buffer_bytes={} promisc={}",
         mode.as_str(),
         config.iface,
         ifindex,
