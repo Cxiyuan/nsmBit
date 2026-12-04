@@ -90,7 +90,7 @@ int xdp_capture(struct xdp_md_min *ctx) {
     if (data_end <= data)
         return XDP_PASS;
 
-    __u32 pkt_len = (__u32)((unsigned long)data_end - (unsigned long)data);
+    __u32 pkt_len = (__u32)((unsigned char *)data_end - (unsigned char *)data);
 
     __u32 key = 0;
     __u32 snaplen = DEFAULT_SNAPLEN;
