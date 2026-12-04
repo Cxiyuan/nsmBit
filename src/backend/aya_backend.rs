@@ -2,10 +2,10 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
-use aya::maps::{Array, MapData, PerCpuArray, RingBuf};
+use aya::maps::{Array, MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::xdp::{XdpError, XdpLinkId, XdpMode};
 use aya::programs::{ProgramError, Xdp};
-use aya::Ebpf;
+use aya::{Ebpf, EbpfError};
 
 use crate::error::{interface, internal, permission, ProbeError};
 use crate::model::{Mode, RING_BUFFER_BYTES};
@@ -200,43 +200,97 @@ fn attach(xdp: &mut Xdp, iface: &str) -> Result<(Mode, XdpLinkId), ProbeError> {
     }
 }
 
-fn map_ebpf_error(error: aya::EbpfError) -> ProbeError {
-    let message = error.to_string();
-    if message.contains("Operation not permitted") || message.contains("Permission denied") {
-        permission(format!("loading the eBPF object was denied: {message}"))
-    } else {
-        interface(format!("failed to load the eBPF object: {message}"))
+fn map_ebpf_error(error: EbpfError) -> ProbeError {
+    match error {
+        // Everything below happens in userspace while parsing the embedded
+        // object (ELF, BTF, sections, relocations). A failure here means the
+        // artifact or this crate is broken, not that the platform lacks XDP
+        // support, so it must never be reported as `unsupported`.
+        EbpfError::ParseError(error) => internal(format!(
+            "failed to parse the embedded eBPF object: {error}"
+        )),
+        EbpfError::BtfError(error) => internal(format!(
+            "failed to parse BTF in the embedded eBPF object: {error}"
+        )),
+        EbpfError::RelocationError(error) => internal(format!(
+            "failed to relocate the embedded eBPF object: {error}"
+        )),
+        EbpfError::BtfRelocationError(error) => internal(format!(
+            "failed to relocate BTF in the embedded eBPF object: {error}"
+        )),
+        EbpfError::NoBTF => internal("the embedded eBPF object contains no BTF"),
+        EbpfError::UnexpectedPinningType { name } => internal(format!(
+            "the embedded eBPF object uses an unexpected pinning type {name}"
+        )),
+        // Maps are created through BPF syscalls while the object is loaded, so
+        // the kernel's answer is a platform signal rather than a parse error.
+        EbpfError::MapError(error) => map_map_error(&error),
+        EbpfError::ProgramError(error) => map_program_load_error(error),
+        EbpfError::FileError { path, error } => crate::error::io(format!(
+            "failed to read the eBPF object `{}`: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn map_map_error(error: &MapError) -> ProbeError {
+    match error {
+        MapError::CreateError { name, io_error } => {
+            if is_permission_errno(io_error.raw_os_error()) {
+                permission(format!("creating the `{name}` map was denied: {io_error}"))
+            } else {
+                interface(format!(
+                    "the kernel rejected the `{name}` map of the embedded eBPF object: {io_error}"
+                ))
+            }
+        }
+        // Any other map error is structural: the object's map definition or
+        // metadata is invalid. That is an artifact defect, not a platform
+        // limitation.
+        _ => internal(format!("the embedded eBPF object has an invalid map definition: {error}")),
     }
 }
 
 fn map_program_load_error(error: ProgramError) -> ProbeError {
-    if let ProgramError::LoadError {
-        io_error,
-        verifier_log,
-    } = &error
-    {
-        if io_error.raw_os_error() == Some(libc::EPERM) {
-            return permission(format!(
-                "loading `xdp_capture` was denied: {io_error}; verifier log: {verifier_log}"
-            ));
+    match &error {
+        ProgramError::LoadError {
+            io_error,
+            verifier_log,
+        } => {
+            if is_permission_errno(io_error.raw_os_error()) {
+                permission(format!(
+                    "loading `xdp_capture` was denied: {io_error}; verifier log: {verifier_log}"
+                ))
+            } else {
+                interface(format!(
+                    "the kernel rejected `xdp_capture`: {io_error}; verifier log:\n{verifier_log}"
+                ))
+            }
         }
-        return interface(format!(
-            "the kernel rejected `xdp_capture`: {io_error}; verifier log:\n{verifier_log}"
-        ));
+        ProgramError::SyscallError(syscall) => {
+            if is_permission_errno(syscall.io_error.raw_os_error()) {
+                permission(format!("loading `xdp_capture` was denied: {error}"))
+            } else if error.to_string().contains("unknown func")
+                || error.to_string().contains("invalid func")
+            {
+                interface(format!(
+                    "the kernel does not support a helper used by this probe (bpf_xdp_load_bytes \
+                     requires Linux 5.18 or newer): {error}"
+                ))
+            } else {
+                interface(format!("failed to load `xdp_capture`: {error}"))
+            }
+        }
+        ProgramError::MapError(error) => map_map_error(error),
+        ProgramError::Btf(error) => internal(format!(
+            "failed to load BTF for `xdp_capture`: {error}"
+        )),
+        _ => interface(format!("failed to load `xdp_capture`: {error}")),
     }
+}
 
-    if is_permission_error(&error) {
-        permission(format!("loading `xdp_capture` was denied: {error}"))
-    } else if error.to_string().contains("unknown func")
-        || error.to_string().contains("invalid func")
-    {
-        interface(format!(
-            "the kernel does not support a helper used by this probe (bpf_xdp_load_bytes \
-             requires Linux 5.18 or newer): {error}"
-        ))
-    } else {
-        interface(format!("failed to load `xdp_capture`: {error}"))
-    }
+fn is_permission_errno(errno: Option<i32>) -> bool {
+    matches!(errno, Some(libc::EPERM | libc::EACCES))
 }
 
 fn is_permission_error(error: &ProgramError) -> bool {

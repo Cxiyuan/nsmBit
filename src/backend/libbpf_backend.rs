@@ -51,10 +51,8 @@ pub fn run(args: CaptureArgs) -> Result<(), ProbeError> {
             env!("OUT_DIR"),
             "/xdp_capture.o"
         )))
-        .map_err(|error| map_libbpf_error("open BPF object", error))?;
-    let object = open
-        .load()
-        .map_err(|error| map_libbpf_error("load BPF object", error))?;
+        .map_err(map_object_open_error)?;
+    let object = open.load().map_err(map_object_load_error)?;
 
     // Apply the requested snaplen before attaching, exactly like the aya
     // backend. Without this the program would always fall back to its built-in
@@ -332,6 +330,22 @@ fn map_libbpf_error(context: &str, error: libbpf_rs::Error) -> ProbeError {
         | ErrorKind::AlreadyExists => interface(format!("{context}: {error}")),
         _ => internal(format!("{context}: {error}")),
     }
+}
+
+/// `bpf_object__open_mem` only parses the embedded ELF in userspace. A failure
+/// here means the object itself is corrupt or unparseable (bad ELF, missing or
+/// invalid section, malformed map/program definition), never that the platform
+/// lacks XDP support, so it must map to `Internal`.
+fn map_object_open_error(error: libbpf_rs::Error) -> ProbeError {
+    internal(format!("failed to parse the embedded BPF object: {error}"))
+}
+
+/// `bpf_object__load` is the first step that talks to the kernel (map creation
+/// and program load). Permission and explicit platform rejections keep their
+/// own classification; other failures stay `Internal` so an artifact defect is
+/// never reported as `unsupported`.
+fn map_object_load_error(error: libbpf_rs::Error) -> ProbeError {
+    map_libbpf_error("load BPF object", error)
 }
 
 struct Sink {
