@@ -41,7 +41,10 @@ impl UdpFrame {
 ///
 /// Passing a complete header (including its checksum field) must return zero.
 pub fn ipv4_checksum(header: &[u8]) -> u16 {
-    assert!(header.len() & 1 == 0, "IPv4 header must have an even length");
+    assert!(
+        header.len() & 1 == 0,
+        "IPv4 header must have an even length"
+    );
     let mut sum: u32 = 0;
     for chunk in header.chunks_exact(2) {
         sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
@@ -56,7 +59,10 @@ pub fn ipv4_checksum(header: &[u8]) -> u16 {
 /// and reordering become detectable in later end-to-end tests.
 pub fn build_udp_frame(sequence: u32, payload_len: usize) -> UdpFrame {
     let total_ip_len = IPV4_HEADER_LEN + UDP_HEADER_LEN + payload_len;
-    assert!(total_ip_len <= usize::from(u16::MAX), "IPv4 length exceeds 16 bits");
+    assert!(
+        total_ip_len <= usize::from(u16::MAX),
+        "IPv4 length exceeds 16 bits"
+    );
 
     let mut bytes = vec![0u8; ETHERNET_HEADER_LEN + total_ip_len];
 

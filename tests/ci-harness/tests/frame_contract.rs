@@ -13,7 +13,11 @@ fn ipv4_header_checksum_is_valid() {
     let frame = build_udp_frame(7, 32);
     let header_end = ETHERNET_HEADER_LEN + IPV4_HEADER_LEN;
     let header = &frame.bytes()[ETHERNET_HEADER_LEN..header_end];
-    assert_eq!(ipv4_checksum(header), 0, "a complete IPv4 header must checksum to zero");
+    assert_eq!(
+        ipv4_checksum(header),
+        0,
+        "a complete IPv4 header must checksum to zero"
+    );
 }
 
 #[test]
