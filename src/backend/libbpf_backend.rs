@@ -10,8 +10,8 @@ use libbpf_rs::{
 
 use crate::capture::{
     check_interface, check_kernel, count_reached, install_signal_handlers, monotonic_timestamp_ns,
-    prepare, print_capture_summary, print_startup, require_root, stop_requested,
-    wall_clock_offset_ns, warn_limitations, StopReason, POLL_SLICE,
+    prepare, print_capture_summary, print_startup, read_promisc_state, require_root,
+    stop_requested, wall_clock_offset_ns, warn_limitations, StopReason, POLL_SLICE,
 };
 use crate::cli::CaptureArgs;
 use crate::error::{interface, internal, permission, ProbeError};
@@ -56,6 +56,22 @@ pub fn run(args: CaptureArgs) -> Result<(), ProbeError> {
         .load()
         .map_err(|error| map_libbpf_error("load BPF object", error))?;
 
+    // Apply the requested snaplen before attaching, exactly like the aya
+    // backend. Without this the program would always fall back to its built-in
+    // default and `--snaplen 64` / `--snaplen 65535` would be ignored.
+    {
+        let config_map = object
+            .maps()
+            .find(|map| map.name() == OsStr::new("config"))
+            .ok_or_else(|| internal("libbpf object is missing the `config` map"))?;
+        let snaplen = config.snaplen.to_ne_bytes();
+        config_map
+            .update(&0u32.to_ne_bytes(), &snaplen, MapFlags::ANY)
+            .map_err(|error| {
+                internal(format!("failed to write snaplen to `config` map: {error}"))
+            })?;
+    }
+
     let (mode, detacher) = attach(&object, ifindex)?;
     print_startup(
         "libbpf-rs",
@@ -63,7 +79,7 @@ pub fn run(args: CaptureArgs) -> Result<(), ProbeError> {
         ifindex,
         mode,
         crate::model::RING_BUFFER_BYTES,
-        promisc.is_some(),
+        read_promisc_state(&config.iface),
     );
     warn_limitations(&config);
 
@@ -115,6 +131,14 @@ pub fn run(args: CaptureArgs) -> Result<(), ProbeError> {
             break;
         }
         if let Err(error) = poll_result {
+            let interrupted = matches!(error.kind(), ErrorKind::Interrupted);
+            if interrupted && stop_requested() {
+                stop_reason = StopReason::Signal;
+                break;
+            }
+            if interrupted {
+                continue;
+            }
             return Err(map_libbpf_error("poll ring buffer", error));
         }
 

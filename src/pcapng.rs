@@ -28,7 +28,9 @@ const EPB_FLAGS: u16 = 2;
 ///
 /// Packets are written to a temporary sibling file and renamed into place on
 /// `finish()`. A failed capture therefore does not leave a half-written
-/// `.pcapng` under the user's requested name.
+/// `.pcapng` under the user's requested name. Both the temporary and the final
+/// file are owner-only (0600); `rename(2)` keeps the inode and its mode, so the
+/// final file is never more permissive than the temporary one.
 pub struct PcapNgWriter {
     out: Option<BufWriter<File>>,
     temp_path: PathBuf,
@@ -44,16 +46,11 @@ impl PcapNgWriter {
         snaplen: u32,
         app_version: &str,
     ) -> Result<Self, ProbeError> {
-        let mut temp_path = path.as_os_str().to_os_string();
-        temp_path.push(format!(".partial.{}", std::process::id()));
-        let temp_path = PathBuf::from(temp_path);
-
-        let file = File::create(&temp_path).map_err(|error| {
-            io_error(format!(
-                "cannot create output file {}: {error}",
-                temp_path.display()
-            ))
-        })?;
+        let (file, temp_path) =
+            crate::private_file::create_private_temp(path).map_err(|error| {
+                let message = format!("cannot create output file {}: {error}", path.display());
+                io_error(message)
+            })?;
         let mut out = BufWriter::new(file);
 
         let app = format!("nsmbit-probe {app_version}");
@@ -128,6 +125,9 @@ impl PcapNgWriter {
             .map_err(|error| io_error(format!("failed to sync pcapng: {error}")))?;
         drop(out);
 
+        // The temporary file was created 0600 and rename(2) preserves the
+        // inode, so the final pcapng is 0600 as well. No wider mode is ever
+        // applied before or after the rename.
         std::fs::rename(&self.temp_path, &self.final_path).map_err(|error| {
             io_error(format!(
                 "failed to move pcapng into place at {}: {error}",

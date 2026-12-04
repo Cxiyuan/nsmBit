@@ -27,6 +27,7 @@ typedef unsigned long long __u64;
 
 #define DEFAULT_SNAPLEN 9000
 #define MAX_CAPTURE_BYTES 65535
+#define RING_BUFFER_BYTES 8388608
 
 /* bpf_ringbuf_reserve() requires a compile-time constant size
  * (ARG_CONST_ALLOC_SIZE_OR_ZERO). Two constant reservation sizes cover the
@@ -62,6 +63,12 @@ struct record_hdr {
     __u32 orig_len;
 } __attribute__((packed));
 
+/* Rust generates `RECORD_HEADER_LEN` from this value (src/build.rs); the
+ * assertion fails the C build if the packed layout ever changes. */
+#define RECORD_HEADER_BYTES 16
+_Static_assert(sizeof(struct record_hdr) == RECORD_HEADER_BYTES,
+               "record_hdr layout changed; update RECORD_HEADER_BYTES");
+
 #define SUBMIT_CAPTURE(bucket, len)                                           \
     do {                                                                      \
         struct record_hdr *rec = bpf_ringbuf_reserve(                          \
@@ -88,7 +95,7 @@ struct record_hdr {
 
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 8 * 1024 * 1024);
+    __uint(max_entries, RING_BUFFER_BYTES);
 } events SEC(".maps");
 
 struct {

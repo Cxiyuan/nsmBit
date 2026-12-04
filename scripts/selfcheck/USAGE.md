@@ -57,7 +57,10 @@ or "1 Gbit/s verified".
    | `summary.txt` | Exit codes, interface, kernel and timestamp |
 
 The script archives evidence even when the self-check or capture fails; it
-returns non-zero so the failure is not mistaken for success.
+returns non-zero so the failure is not mistaken for success. All evidence
+files are owner-only (`0600`): the script sets `umask 077`, and the probe
+creates its pcapng and JSON through 0600 temporary files that are atomically
+renamed into place.
 
 ## 4. Self-check JSON fields
 
@@ -85,6 +88,9 @@ Honesty rules:
   that actually succeeded.
 - `unsupported` / `unknown` is used when the kernel, driver, permissions or
   platform cannot provide a real answer. The `limitations` array explains why.
+  A malformed or incomplete eBPF object (missing map/program, wrong map type)
+  is an internal error and is reported as `unknown` with the real reason, never
+  as `unsupported`.
 - `promisc` is restored before the report is written; `promisc_details.restored`
   records whether the restore succeeded.
 
@@ -92,7 +98,15 @@ Honesty rules:
 
 - pcapng is written to a temporary sibling file and renamed into place only
   after a clean finish, so a failed run does not leave a half file under the
-  requested name.
+  requested name. The first temporary name is `<output>.partial.<pid>` with a
+  random-suffix fallback on collision; it is opened with
+  `O_CREAT|O_EXCL|O_NOFOLLOW` so a pre-created file or symlink is never followed
+  or truncated. Both the temporary and final pcapng are owner-only (`0600`).
+- The self-check JSON is written the same way: a 0600 temporary sibling is
+  atomically renamed into place, so the final JSON is never more permissive.
+- SIGINT/SIGTERM stop the capture loop cleanly: the pcapng is flushed and
+  atomically finalised, promiscuous mode is cleared, and the XDP program is
+  detached before exit. The summary line records `reason=signal`.
 - VLAN tags are preserved because the raw L2 frame is copied.
 - `--snaplen 9000` keeps jumbo frames up to 9000 bytes. If the interface MTU is
   below 9000, a warning is printed: frames larger than MTU + overhead cannot
@@ -133,6 +147,8 @@ LGPL-2.1/BSD-2-Clause choice must be recorded as a deliberate decision.
 - `bpf_xdp_load_bytes` requires Linux 5.18+. Older kernels are reported as
   unsupported rather than silently producing an empty capture.
 - VLAN offload state depends on `ethtool` being installed.
-- This is a PoC pcapng writer and a minimal CLI, not the stage-1 product CLI
-  (no filtering, meta/stats files, resource limits or graceful-signal
-  handling yet).
+- This is a PoC pcapng writer and a minimal CLI, not the stage-1 product CLI.
+  Filtering, meta/stats files, resource limits and the stage-1 exit-code
+  contract are not implemented yet. Stage 0 already handles SIGINT/SIGTERM by
+  finalising the pcapng, clearing promisc and detaching XDP, and exits `0` for
+  a signal-stopped capture (`reason=signal`).

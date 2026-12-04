@@ -14,5 +14,6 @@ pub mod error;
 pub mod model;
 pub mod net;
 pub mod pcapng;
+pub mod private_file;
 pub mod selfcheck;
 pub mod sysinfo;

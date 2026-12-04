@@ -46,6 +46,11 @@ extern "C" fn request_stop(_: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+/// Installs SIGINT/SIGTERM handlers that only set `STOP_REQUESTED`.
+///
+/// The capture loop turns the flag into `StopReason::Signal` and then runs the
+/// normal finalisation path: flush and atomically rename the pcapng, restore
+/// promisc, detach XDP, and print `reason=signal` before exiting `0`.
 pub(crate) fn install_signal_handlers() -> Result<(), ProbeError> {
     let handler = request_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
     for signal in [libc::SIGINT, libc::SIGTERM] {
@@ -92,7 +97,7 @@ pub fn run_aya(args: CaptureArgs) -> Result<(), ProbeError> {
         ifindex,
         mode,
         backend.ring_buffer_bytes(),
-        promisc.is_some(),
+        read_promisc_state(&config.iface),
     );
     warn_limitations(&config);
 
@@ -173,24 +178,38 @@ pub(crate) fn check_kernel() -> Result<(), ProbeError> {
     Ok(())
 }
 
+pub(crate) fn read_promisc_state(iface: &str) -> Option<bool> {
+    match net::read_promisc(iface) {
+        Ok(state) => Some(state),
+        Err(error) => {
+            eprintln!("warning: failed to read IFF_PROMISC state for {iface}: {error}");
+            None
+        }
+    }
+}
+
 pub(crate) fn print_startup(
     backend: &str,
     config: &CaptureConfig,
     ifindex: u32,
     mode: Mode,
     ring_buffer_bytes: u32,
-    promisc: bool,
+    promisc: Option<bool>,
 ) {
     let kernel = sysinfo::kernel_info().release;
+    let promisc = match promisc {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "unknown",
+    };
     println!(
         "backend={backend} mode={} interface={} ifindex={} kernel={kernel} snaplen={} \
-         ring_buffer_bytes={} promisc={}",
+         ring_buffer_bytes={} promisc={promisc}",
         mode.as_str(),
         config.iface,
         ifindex,
         config.snaplen,
         ring_buffer_bytes,
-        if promisc { "on" } else { "off" }
     );
 }
 

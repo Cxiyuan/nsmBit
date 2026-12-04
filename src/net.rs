@@ -148,13 +148,17 @@ pub fn set_promisc(iface: &str, enabled: bool) -> Result<(), ProbeError> {
     write_flags(iface, updated)
 }
 
-/// Enables promiscuous mode and restores the original flags on drop.
+/// Enables promiscuous mode and clears only `IFF_PROMISC` on drop.
+///
+/// The guard is constructed immediately after the flag is written, so a failed
+/// verification (including a failed `read_flags`) still restores the
+/// interface. Restore reads the current flags and clears only `IFF_PROMISC`,
+/// preserving any other flag changes made by someone else in the meantime.
 ///
 /// `restore()` is the explicit, error-reporting path used by the capture
 /// command; `Drop` is only a last-resort cleanup and warns if it fails.
 pub struct PromiscGuard {
     iface: String,
-    original_flags: libc::c_short,
     changed: bool,
 }
 
@@ -166,51 +170,57 @@ impl PromiscGuard {
         if original_flags & promisc_bit != 0 {
             return Ok(Self {
                 iface: iface.to_string(),
-                original_flags,
                 changed: false,
             });
         }
 
         write_flags(iface, original_flags | promisc_bit)?;
+        let guard = Self {
+            iface: iface.to_string(),
+            changed: true,
+        };
+
+        // From here on `Drop` clears IFF_PROMISC, so neither a failed read nor
+        // a kernel that silently drops the flag can leave it enabled.
         let observed = read_flags(iface)?;
         if observed & promisc_bit == 0 {
-            let restore_result = write_flags(iface, original_flags);
-            if let Err(error) = restore_result {
-                eprintln!(
-                    "warning: failed to restore original flags on {iface} after promisc verification failed: {error}"
-                );
-            }
             return Err(interface(format!(
                 "kernel did not keep IFF_PROMISC enabled on {iface}"
             )));
         }
 
-        Ok(Self {
-            iface: iface.to_string(),
-            original_flags,
-            changed: true,
-        })
-    }
-
-    pub fn was_already_enabled(&self) -> bool {
-        self.original_flags & libc::IFF_PROMISC as libc::c_short != 0
+        Ok(guard)
     }
 
     pub fn restore(mut self) -> Result<(), ProbeError> {
         if self.changed {
-            write_flags(&self.iface, self.original_flags)?;
+            self.clear_promisc()?;
             self.changed = false;
         }
         Ok(())
+    }
+
+    /// Clears only `IFF_PROMISC` from the current flags.
+    ///
+    /// The original flag set is intentionally not written back: other flags
+    /// may have changed while the capture was running, and restoring this
+    /// process's single change must not overwrite them.
+    fn clear_promisc(&self) -> Result<(), ProbeError> {
+        let promisc_bit = libc::IFF_PROMISC as libc::c_short;
+        let current = read_flags(&self.iface)?;
+        if current & promisc_bit == 0 {
+            return Ok(());
+        }
+        write_flags(&self.iface, current & !promisc_bit)
     }
 }
 
 impl Drop for PromiscGuard {
     fn drop(&mut self) {
         if self.changed {
-            if let Err(error) = write_flags(&self.iface, self.original_flags) {
+            if let Err(error) = self.clear_promisc() {
                 eprintln!(
-                    "warning: failed to restore original interface flags for {}: {error}",
+                    "warning: failed to clear IFF_PROMISC for {}: {error}",
                     self.iface
                 );
             }

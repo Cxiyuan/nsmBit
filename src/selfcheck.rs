@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::Path;
 use std::time::SystemTime;
 
 use serde::Serialize;
@@ -335,18 +336,23 @@ fn probe_promisc(iface: &str) -> PromiscDetails {
         };
     }
 
-    if let Err(error) = net::set_promisc(iface, true) {
-        return PromiscDetails {
-            supported: false,
-            enabled: false,
-            restored: false,
-            was_enabled_before: false,
-            reason: Some(error.to_string()),
-        };
-    }
+    // `PromiscGuard::enable` already constructs the guard immediately after
+    // setting IFF_PROMISC, so any failed verification restores the interface.
+    let guard = match net::PromiscGuard::enable(iface) {
+        Ok(guard) => guard,
+        Err(error) => {
+            return PromiscDetails {
+                supported: false,
+                enabled: false,
+                restored: false,
+                was_enabled_before: false,
+                reason: Some(error.to_string()),
+            };
+        }
+    };
 
     let enabled = net::read_promisc(iface).unwrap_or(false);
-    let restore = net::set_promisc(iface, false);
+    let restore = guard.restore();
     PromiscDetails {
         supported: enabled,
         enabled,
@@ -385,11 +391,18 @@ fn probe_xdp(iface: &str) -> XdpProbe {
         }
         Err(error) => {
             let mode = match &error {
+                // Missing maps/programs or an unexpected map type are bugs in
+                // this crate, not a platform rejection. Report `unknown` with
+                // the real reason instead of claiming the platform is
+                // unsupported.
+                ProbeError::Internal(_) => Mode::Unknown,
                 ProbeError::Permission(_) => Mode::Unknown,
                 ProbeError::Interface(message) if message.contains("already attached") => {
                     Mode::Unknown
                 }
-                _ => Mode::Unsupported,
+                // Only a platform/XDP rejection is reported as unsupported.
+                ProbeError::Interface(_) => Mode::Unsupported,
+                ProbeError::Usage(_) | ProbeError::Io(_) => Mode::Unknown,
             };
             XdpProbe {
                 mode,
@@ -406,19 +419,42 @@ fn probe_xdp(iface: &str) -> XdpProbe {
 }
 
 fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<(), ProbeError> {
-    let mut temp_path = path.as_os_str().to_os_string();
-    temp_path.push(format!(".partial.{}", std::process::id()));
-    let temp_path = PathBuf::from(temp_path);
+    let (mut file, temp_path) =
+        crate::private_file::create_private_temp(path).map_err(|error| {
+            let message = format!("cannot write selfcheck report {}: {error}", path.display());
+            io_error(message)
+        })?;
 
-    std::fs::write(&temp_path, bytes).map_err(|error| {
-        io_error(format!(
-            "cannot write selfcheck report {}: {error}",
-            temp_path.display()
-        ))
-    })?;
+    let write_result = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
+    drop(file);
 
+    if let Err(error) = write_result {
+        if let Err(cleanup) = std::fs::remove_file(&temp_path) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "warning: failed to remove partial selfcheck report {}: {cleanup}",
+                    temp_path.display()
+                );
+            }
+        }
+        let message = format!("cannot write selfcheck report {}: {error}", path.display());
+        return Err(io_error(message));
+    }
+
+    // The temporary file was created 0600 and rename(2) preserves the inode,
+    // so the final JSON is owner-only before and after the atomic replace.
     if let Err(error) = std::fs::rename(&temp_path, path) {
-        let _ = std::fs::remove_file(&temp_path);
+        if let Err(cleanup) = std::fs::remove_file(&temp_path) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "warning: failed to remove partial selfcheck report {}: {cleanup}",
+                    temp_path.display()
+                );
+            }
+        }
         return Err(io_error(format!(
             "cannot move selfcheck report into place at {}: {error}",
             path.display()
