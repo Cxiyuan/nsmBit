@@ -96,7 +96,7 @@ fn c_define_u64(source: &str, name: &str) -> u64 {
             continue;
         }
         let raw = parts.next().unwrap_or("").trim();
-        let literal = raw.trim_end_matches(|value: char| matches!(value, 'u' | 'U' | 'l' | 'L'));
+        let literal = raw.trim_end_matches(&['u', 'U', 'l', 'L'][..]);
         return literal.parse().unwrap_or_else(|error| {
             panic!(
                 "src/ebpf/xdp_capture.c: #define {name} must be a decimal integer literal, got {raw:?}: {error}"
