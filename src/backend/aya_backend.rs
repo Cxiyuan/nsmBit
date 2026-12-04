@@ -36,11 +36,12 @@ impl AyaBackend {
             let map = ebpf
                 .map_mut("config")
                 .ok_or_else(|| internal("eBPF object is missing the `config` map"))?;
-            let mut config: Array<&mut MapData, u32> = Array::try_from(map)
-                .map_err(|error| internal(format!("`config` map has an unexpected type: {error}")))?;
-            config
-                .set(0, snaplen, 0)
-                .map_err(|error| internal(format!("failed to write snaplen to `config`: {error}")))?;
+            let mut config: Array<&mut MapData, u32> = Array::try_from(map).map_err(|error| {
+                internal(format!("`config` map has an unexpected type: {error}"))
+            })?;
+            config.set(0, snaplen, 0).map_err(|error| {
+                internal(format!("failed to write snaplen to `config`: {error}"))
+            })?;
         }
 
         let (mode, link_id) = {

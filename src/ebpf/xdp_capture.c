@@ -28,6 +28,44 @@ typedef unsigned long long __u64;
 #define DEFAULT_SNAPLEN 9000
 #define MAX_CAPTURE_BYTES 65535
 
+/* Fixed reservation buckets for bpf_ringbuf_reserve(). The verifier requires
+ * the size argument to be a compile-time constant
+ * (ARG_CONST_ALLOC_SIZE_OR_ZERO), so a variable
+ * `sizeof(header) + cap_len` reservation is rejected. Reserving one of a few
+ * constant buckets and clamping cap_len to it keeps the program loadable while
+ * still letting small packets use a small slot, so an 8 MiB ring buffer can
+ * absorb a normal burst without spurious drops. The record header carries the
+ * real captured length, and the unused tail of the bucket is never read by
+ * userspace. */
+#define CAPTURE_BUCKET_SMALL 256
+#define CAPTURE_BUCKET_MEDIUM 1024
+#define CAPTURE_BUCKET_LARGE 4096
+#define CAPTURE_BUCKET_JUMBO 16384
+
+#define SUBMIT_CAPTURE(bucket)                                                \
+    do {                                                                      \
+        struct record_hdr *rec = bpf_ringbuf_reserve(                         \
+            &events, sizeof(struct record_hdr) + (bucket), 0);                \
+        if (!rec) {                                                           \
+            /* The copy is dropped; the original packet is still passed. */   \
+            count_drop();                                                     \
+            return XDP_PASS;                                                  \
+        }                                                                     \
+        rec->ts_ns = bpf_ktime_get_ns();                                      \
+        rec->cap_len = cap_len;                                               \
+        rec->orig_len = pkt_len;                                              \
+        void *payload =                                                       \
+            (void *)((unsigned long)rec + sizeof(struct record_hdr));         \
+        long copied = bpf_xdp_load_bytes(ctx, 0, payload, cap_len);           \
+        if (copied < 0) {                                                     \
+            bpf_ringbuf_discard(rec, 0);                                      \
+            count_drop();                                                     \
+            return XDP_PASS;                                                  \
+        }                                                                     \
+        bpf_ringbuf_submit(rec, 0);                                           \
+        return XDP_PASS;                                                      \
+    } while (0)
+
 /* Minimal prefix of struct xdp_md from linux/bpf.h. Only data/data_end are
  * accessed; defining it locally keeps the build independent of kernel headers
  * on the build host. */
@@ -101,31 +139,20 @@ int xdp_capture(struct xdp_md_min *ctx) {
         snaplen = DEFAULT_SNAPLEN;
 
     __u32 cap_len = pkt_len < snaplen ? pkt_len : snaplen;
+    if (cap_len > MAX_CAPTURE_BYTES)
+        cap_len = MAX_CAPTURE_BYTES;
     if (cap_len == 0)
         return XDP_PASS;
 
-    __u64 total = (__u64)sizeof(struct record_hdr) + cap_len;
-    struct record_hdr *rec = bpf_ringbuf_reserve(&events, total, 0);
-    if (!rec) {
-        /* The copy is dropped; the original packet is still passed. */
-        count_drop();
-        return XDP_PASS;
-    }
-
-    rec->ts_ns = bpf_ktime_get_ns();
-    rec->cap_len = cap_len;
-    rec->orig_len = pkt_len;
-
-    void *payload = (void *)((unsigned long)rec + sizeof(struct record_hdr));
-    long copied = bpf_xdp_load_bytes(ctx, 0, payload, cap_len);
-    if (copied < 0) {
-        bpf_ringbuf_discard(rec, 0);
-        count_drop();
-        return XDP_PASS;
-    }
-
-    bpf_ringbuf_submit(rec, 0);
-    return XDP_PASS;
+    if (cap_len <= CAPTURE_BUCKET_SMALL)
+        SUBMIT_CAPTURE(CAPTURE_BUCKET_SMALL);
+    if (cap_len <= CAPTURE_BUCKET_MEDIUM)
+        SUBMIT_CAPTURE(CAPTURE_BUCKET_MEDIUM);
+    if (cap_len <= CAPTURE_BUCKET_LARGE)
+        SUBMIT_CAPTURE(CAPTURE_BUCKET_LARGE);
+    if (cap_len <= CAPTURE_BUCKET_JUMBO)
+        SUBMIT_CAPTURE(CAPTURE_BUCKET_JUMBO);
+    SUBMIT_CAPTURE(MAX_CAPTURE_BYTES);
 }
 
 char _license[] SEC("license") = "Dual BSD/GPL";

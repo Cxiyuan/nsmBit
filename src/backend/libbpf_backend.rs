@@ -33,7 +33,7 @@ pub fn run(args: CaptureArgs) -> Result<(), ProbeError> {
     check_kernel()?;
     install_signal_handlers()?;
 
-    let mut writer = PcapNgWriter::create(
+    let writer = PcapNgWriter::create(
         &config.output,
         &config.iface,
         config.snaplen,
@@ -102,7 +102,7 @@ pub fn run(args: CaptureArgs) -> Result<(), ProbeError> {
         .map_err(|error| map_libbpf_error("build ring buffer", error))?;
 
     let start = Instant::now();
-    let mut stop_reason = StopReason::Timeout;
+    let stop_reason;
     loop {
         let poll_result = ring.poll(POLL_SLICE);
         if sink.borrow().stop {
@@ -162,9 +162,7 @@ pub fn run(args: CaptureArgs) -> Result<(), ProbeError> {
         Ok(drops) => drops,
         Err(error) => {
             if let Err(detach_error) = detacher.detach() {
-                eprintln!(
-                    "warning: failed to detach XDP after drop-counter error: {detach_error}"
-                );
+                eprintln!("warning: failed to detach XDP after drop-counter error: {detach_error}");
             }
             restore_promisc(promisc);
             return Err(error);
@@ -194,8 +192,8 @@ pub fn run(args: CaptureArgs) -> Result<(), ProbeError> {
 }
 
 fn attach(object: &Object, ifindex: u32) -> Result<(Mode, XdpDetacher), ProbeError> {
-    let ifindex = i32::try_from(ifindex)
-        .map_err(|_| interface("interface index does not fit in i32"))?;
+    let ifindex =
+        i32::try_from(ifindex).map_err(|_| interface("interface index does not fit in i32"))?;
     let program = object
         .progs()
         .find(|program| program.name() == OsStr::new("xdp_capture"))
@@ -204,9 +202,11 @@ fn attach(object: &Object, ifindex: u32) -> Result<(Mode, XdpDetacher), ProbeErr
         .as_fd()
         .try_clone_to_owned()
         .map_err(|error| internal(format!("failed to duplicate program fd: {error}")))?;
-    let detach_fd = fd
-        .try_clone()
-        .map_err(|error| internal(format!("failed to duplicate program fd for detach: {error}")))?;
+    let detach_fd = fd.try_clone().map_err(|error| {
+        internal(format!(
+            "failed to duplicate program fd for detach: {error}"
+        ))
+    })?;
 
     let xdp = Xdp::new(fd.as_fd());
     match xdp.attach(ifindex, XdpFlags::DRV_MODE) {
@@ -371,7 +371,7 @@ impl XdpDetacher {
     fn detach(mut self) -> Result<(), ProbeError> {
         {
             let xdp = Xdp::new(self.fd.as_fd());
-            xdp.detach(self.ifindex, self.flags)
+            xdp.detach(self.ifindex, self.flags.clone())
                 .map_err(|error| map_libbpf_error("detach XDP", error))?;
         }
         self.armed = false;
@@ -383,7 +383,7 @@ impl Drop for XdpDetacher {
     fn drop(&mut self) {
         if self.armed {
             let xdp = Xdp::new(self.fd.as_fd());
-            if let Err(error) = xdp.detach(self.ifindex, self.flags) {
+            if let Err(error) = xdp.detach(self.ifindex, self.flags.clone()) {
                 eprintln!("warning: failed to detach XDP program: {error}");
             }
         }

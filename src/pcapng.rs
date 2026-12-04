@@ -181,11 +181,7 @@ fn write_section_header(out: &mut impl Write, app: &str) -> io::Result<()> {
     write_block(out, BLOCK_SHB, &body)
 }
 
-fn write_interface_description(
-    out: &mut impl Write,
-    iface: &str,
-    snaplen: u32,
-) -> io::Result<()> {
+fn write_interface_description(out: &mut impl Write, iface: &str, snaplen: u32) -> io::Result<()> {
     let mut body = Vec::new();
     body.extend_from_slice(&LINKTYPE_ETHERNET.to_le_bytes());
     body.extend_from_slice(&0u16.to_le_bytes()); // reserved

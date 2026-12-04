@@ -28,9 +28,7 @@ fn main() {
         .arg(&object)
         .output()
         .unwrap_or_else(|error| {
-            panic!(
-                "failed to run `{clang}`: {error}. Install clang (14 or newer) or set CLANG."
-            )
+            panic!("failed to run `{clang}`: {error}. Install clang (14 or newer) or set CLANG.")
         });
 
     if !output.status.success() {

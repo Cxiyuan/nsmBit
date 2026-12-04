@@ -19,9 +19,9 @@ pub fn validate_iface_name(iface: &str) -> Result<(), ProbeError> {
             "--iface is too long for a Linux interface name (max {IF_NAME_MAX} bytes)"
         )));
     }
-    let allowed = iface
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':' | b'@'));
+    let allowed = iface.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':' | b'@')
+    });
     if !allowed {
         return Err(usage(format!(
             "--iface contains characters that are not allowed in this probe: {iface:?}"

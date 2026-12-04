@@ -6,9 +6,7 @@ use std::time::{Duration, Instant};
 use crate::backend::aya_backend::AyaBackend;
 use crate::cli::CaptureArgs;
 use crate::error::{interface, internal, permission, usage, ProbeError};
-use crate::model::{
-    kernel_supports_xdp_load_bytes, parse_record, Mode, MAX_SNAPLEN, MIN_SNAPLEN,
-};
+use crate::model::{kernel_supports_xdp_load_bytes, parse_record, Mode, MAX_SNAPLEN, MIN_SNAPLEN};
 use crate::net::{self, PromiscGuard};
 use crate::pcapng::PcapNgWriter;
 use crate::sysinfo;
@@ -122,7 +120,8 @@ pub(crate) fn count_reached(count: u64, written: u64) -> bool {
     count > 0 && written >= count
 }
 
-pub(crate) fn prepare(args: &CaptureArgs) -> Result<CaptureConfig, ProbeError> {    net::validate_iface_name(&args.iface)?;
+pub(crate) fn prepare(args: &CaptureArgs) -> Result<CaptureConfig, ProbeError> {
+    net::validate_iface_name(&args.iface)?;
 
     if args.count == 0 && args.timeout == 0 {
         return Err(usage(
@@ -242,45 +241,48 @@ fn capture_aya_loop(
     let mut stop_reason = None;
     let mut write_error = None;
 
-    {
-        let mut callback = |data: &[u8]| -> bool {
-            let Some(record) = parse_record(data) else {
-                user_drops += 1;
-                return true;
+    loop {
+        // The callback mutably borrows the capture counters. Keeping it inside
+        // a scope that ends before the loop reads those counters avoids holding
+        // the borrow across iterations.
+        {
+            let mut callback = |data: &[u8]| -> bool {
+                let Some(record) = parse_record(data) else {
+                    user_drops += 1;
+                    return true;
+                };
+
+                let timestamp = monotonic_timestamp_ns(offset_ns, record.ts_ns);
+                if let Err(error) = writer.write_packet(
+                    timestamp,
+                    record.orig_len.max(record.cap_len),
+                    record.payload,
+                ) {
+                    write_error = Some(error);
+                    return false;
+                }
+
+                written += 1;
+                !count_reached(config.count, written)
             };
 
-            let timestamp = monotonic_timestamp_ns(offset_ns, record.ts_ns);
-            if let Err(error) = writer.write_packet(
-                timestamp,
-                record.orig_len.max(record.cap_len),
-                record.payload,
-            ) {
-                write_error = Some(error);
-                return false;
-            }
-
-            written += 1;
-            !count_reached(config.count, written)
-        };
-
-        loop {
             backend.poll(POLL_SLICE, &mut callback)?;
-            if write_error.is_some() {
+        }
+        if write_error.is_some() {
+            break;
+        }
+        if count_reached(config.count, written) {
+            stop_reason = Some(StopReason::Count);
+            break;
+        }
+        if stop_requested() {
+            stop_reason = Some(StopReason::Signal);
+            break;
+        }
+        if let Some(limit) = config.timeout {
+            if start.elapsed() >= limit {
+                stop_reason = Some(StopReason::Timeout);
                 break;
-            }
-            if count_reached(config.count, written) {
-                stop_reason = Some(StopReason::Count);
-                break;
-            }
-            if stop_requested() {
-                stop_reason = Some(StopReason::Signal);
-                break;
-            }
-            if let Some(limit) = config.timeout {
-                if start.elapsed() >= limit {
-                    stop_reason = Some(StopReason::Timeout);
-                    break;
-                }
             }
         }
     }
@@ -357,9 +359,7 @@ fn finalize(
         }
         Err(error) => {
             if let Err(cleanup) = drops_result {
-                eprintln!(
-                    "warning: failed to read drop counters during error cleanup: {cleanup}"
-                );
+                eprintln!("warning: failed to read drop counters during error cleanup: {cleanup}");
             }
             if let Err(cleanup) = finish_result {
                 eprintln!("warning: failed to detach XDP during error cleanup: {cleanup}");
