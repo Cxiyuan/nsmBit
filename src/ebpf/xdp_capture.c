@@ -1,0 +1,131 @@
+// Minimal XDP capture program for the nsmBit stage-0 probe.
+//
+// Contract:
+//   * always return XDP_PASS; the mirrored packet is never dropped or modified;
+//   * copy at most `snaplen` bytes of the original L2 frame (VLAN tags included)
+//     into a ring buffer entry;
+//   * when the ring buffer is full, drop only the copy and increment a
+//     per-CPU counter. Traffic keeps flowing.
+//
+// The object is compiled for the generic `bpf` target by src/build.rs with
+// clang -O2 -g. BTF is emitted so aya can discover the map definitions and
+// libbpf can load the same object.
+
+typedef unsigned char __u8;
+typedef unsigned int __u32;
+typedef unsigned long long __u64;
+
+#define SEC(name) __attribute__((section(name), used))
+#define __uint(name, val) int (*name)[val]
+#define __type(name, val) typeof(val) *name
+
+#define XDP_PASS 2
+
+#define BPF_MAP_TYPE_ARRAY 2
+#define BPF_MAP_TYPE_PERCPU_ARRAY 6
+#define BPF_MAP_TYPE_RINGBUF 27
+
+#define DEFAULT_SNAPLEN 9000
+#define MAX_CAPTURE_BYTES 65535
+
+/* Minimal prefix of struct xdp_md from linux/bpf.h. Only data/data_end are
+ * accessed; defining it locally keeps the build independent of kernel headers
+ * on the build host. */
+struct xdp_md_min {
+    __u32 data;
+    __u32 data_end;
+    __u32 data_meta;
+    __u32 ingress_ifindex;
+    __u32 rx_queue_index;
+    __u32 egress_ifindex;
+};
+
+struct record_hdr {
+    __u64 ts_ns;   /* CLOCK_MONOTONIC nanoseconds from bpf_ktime_get_ns(). */
+    __u32 cap_len; /* bytes copied into this record. */
+    __u32 orig_len;
+} __attribute__((packed));
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 8 * 1024 * 1024);
+} events SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} config SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} drops SEC(".maps");
+
+static __u64 (*bpf_ktime_get_ns)(void) = (void *)5;
+static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
+static void *(*bpf_ringbuf_reserve)(void *ringbuf, __u64 size, __u64 flags) = (void *)131;
+static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)132;
+static void (*bpf_ringbuf_discard)(void *data, __u64 flags) = (void *)133;
+/* BPF_FUNC_xdp_load_bytes, available since Linux 5.18. The userspace probe
+ * checks the kernel version before attaching and reports a clear error on
+ * older kernels instead of pretending the program works. */
+static long (*bpf_xdp_load_bytes)(struct xdp_md_min *ctx, __u32 offset, void *buf,
+                                  __u32 len) = (void *)189;
+
+static __attribute__((always_inline)) void count_drop(void) {
+    __u32 key = 0;
+    __u64 *value = bpf_map_lookup_elem(&drops, &key);
+    if (value)
+        *value += 1;
+}
+
+SEC("xdp")
+int xdp_capture(struct xdp_md_min *ctx) {
+    void *data = (void *)(unsigned long)ctx->data;
+    void *data_end = (void *)(unsigned long)ctx->data_end;
+    if (data_end <= data)
+        return XDP_PASS;
+
+    __u32 pkt_len = (__u32)((unsigned long)data_end - (unsigned long)data);
+
+    __u32 key = 0;
+    __u32 snaplen = DEFAULT_SNAPLEN;
+    __u32 *configured = bpf_map_lookup_elem(&config, &key);
+    if (configured)
+        snaplen = *configured;
+    if (snaplen == 0 || snaplen > MAX_CAPTURE_BYTES)
+        snaplen = DEFAULT_SNAPLEN;
+
+    __u32 cap_len = pkt_len < snaplen ? pkt_len : snaplen;
+    if (cap_len == 0)
+        return XDP_PASS;
+
+    __u64 total = (__u64)sizeof(struct record_hdr) + cap_len;
+    struct record_hdr *rec = bpf_ringbuf_reserve(&events, total, 0);
+    if (!rec) {
+        /* The copy is dropped; the original packet is still passed. */
+        count_drop();
+        return XDP_PASS;
+    }
+
+    rec->ts_ns = bpf_ktime_get_ns();
+    rec->cap_len = cap_len;
+    rec->orig_len = pkt_len;
+
+    void *payload = (void *)((unsigned long)rec + sizeof(struct record_hdr));
+    long copied = bpf_xdp_load_bytes(ctx, 0, payload, cap_len);
+    if (copied < 0) {
+        bpf_ringbuf_discard(rec, 0);
+        count_drop();
+        return XDP_PASS;
+    }
+
+    bpf_ringbuf_submit(rec, 0);
+    return XDP_PASS;
+}
+
+char _license[] SEC("license") = "Dual BSD/GPL";
