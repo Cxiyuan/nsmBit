@@ -21,7 +21,13 @@ ETH_P_8021Q = 0x8100
 
 def write_json(path, payload):
     temporary = "{}.tmp.{}".format(path, os.getpid())
-    with open(temporary, "w", encoding="utf-8") as handle:
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+    )
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
         json.dump(payload, handle, indent=2, sort_keys=True)
         handle.write("\n")
     os.replace(temporary, path)

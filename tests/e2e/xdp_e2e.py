@@ -2519,7 +2519,7 @@ def embedded_ebpf_object_bounds(data):
         offset = start + 1
     check(
         len(candidates) == 1,
-        "expected exactly one embedded eBPF object in {}, found {}".format(
+        "expected exactly one embedded eBPF object, found {}".format(
             len(candidates)
         ),
     )
