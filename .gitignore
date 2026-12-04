@@ -6,6 +6,9 @@
 /产品文档/
 /参考项目/
 
+# 所有 README.md 仅本地保留，不进入仓库
+[Rr][Ee][Aa][Dd][Mm][Ee].[Mm][Dd]
+
 # 操作系统/编辑器噪音
 Thumbs.db
 .DS_Store
