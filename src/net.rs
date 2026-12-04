@@ -311,9 +311,8 @@ pub fn snaplen_advice(mtu: Option<u32>) -> SnaplenAdvice {
         Some(mtu) => {
             let jumbo_frame_capable = mtu >= 9000;
             let max_frame_bytes = mtu.saturating_add(18); // Ethernet + one VLAN tag.
-            let recommended = max_frame_bytes
-                .max(crate::model::DEFAULT_SNAPLEN)
-                .min(crate::model::MAX_SNAPLEN);
+            let recommended =
+                max_frame_bytes.clamp(crate::model::DEFAULT_SNAPLEN, crate::model::MAX_SNAPLEN);
             let reason = if jumbo_frame_capable {
                 format!(
                     "MTU {mtu} can carry jumbo frames; snaplen {recommended} keeps a full frame \

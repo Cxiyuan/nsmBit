@@ -96,7 +96,7 @@ impl PcapNgWriter {
         body.extend_from_slice(&(captured_len as u32).to_le_bytes());
         body.extend_from_slice(&original_len.to_le_bytes());
         body.extend_from_slice(data);
-        while body.len() % 4 != 0 {
+        while !body.len().is_multiple_of(4) {
             body.push(0);
         }
 
@@ -204,7 +204,7 @@ fn push_option(body: &mut Vec<u8>, code: u16, value: &[u8]) {
 }
 
 fn write_block(out: &mut impl Write, block_type: u32, body: &[u8]) -> io::Result<()> {
-    if body.len() % 4 != 0 {
+    if !body.len().is_multiple_of(4) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "pcapng block body must be a multiple of 4 bytes",

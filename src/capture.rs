@@ -224,8 +224,8 @@ pub(crate) fn wall_clock_offset_ns() -> i128 {
     sysinfo::wall_clock_offset_ns()
 }
 
-pub(crate) fn monotonic_timestamp_ns(offset_ns: i128, eBPF_ts_ns: u64) -> i64 {
-    let timestamp = offset_ns.saturating_add(i128::from(eBPF_ts_ns));
+pub(crate) fn monotonic_timestamp_ns(offset_ns: i128, ebpf_ts_ns: u64) -> i64 {
+    let timestamp = offset_ns.saturating_add(i128::from(ebpf_ts_ns));
     timestamp.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
@@ -336,8 +336,6 @@ fn finalize(
         Ok((written, user_drops, reason)) => {
             // Persist the capture first: a drop-counter or detach failure must
             // not throw away packets the userspace program already copied.
-            let drops_result = drops_result;
-            let detach_result = finish_result;
             writer.finish()?;
 
             let kernel_drops = drops_result?;
@@ -351,7 +349,7 @@ fn finalize(
                 &config.output,
             );
 
-            detach_result?;
+            finish_result?;
 
             // The capture data is safely on disk; a failed promisc restore is
             // still reported as a failure so the operator can fix the NIC.
