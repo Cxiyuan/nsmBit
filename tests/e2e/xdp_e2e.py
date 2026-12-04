@@ -20,6 +20,27 @@ Scenarios:
              with promisc off; that platform behavior is asserted for
              consistency and recorded, not judged as the real-NIC negative.
   selfcheck  the self-check JSON is complete and truthful; promisc restored.
+  permissions
+             probe-written pcapng, selfcheck JSON and logs are exactly 0600.
+  signals    SIGINT and SIGTERM finalise the pcapng, report reason=signal,
+             exit 0, restore promisc and detach XDP; the peer still receives
+             every frame (XDP_PASS).
+  snaplen    `--snaplen 64` truncates the captured bytes; `--snaplen 65535`
+             with a 20,000-byte frame proves the value reached the eBPF config
+             map (a missing write would fall back to the 9000-byte default).
+  ring-overflow
+             SIGSTOP the userspace consumer, send 300 jumbo frames, resume and
+             stop: drops must be counted, captured + kernel_drops must equal
+             300, and the peer must receive all 300 originals (XDP_PASS).
+  selfcheck-internal
+             a CI-generated fixture with a missing map/program in the embedded
+             eBPF object must be reported as unknown with the real reason, never
+             as unsupported.
+  selfcheck-package
+             extract the CI-built FP-0.3 package, verify its contents, modes,
+             SHA256SUMS and archive mode, then run the documented
+             scripts/selfcheck/run-selfcheck.sh wrapper on a veth pair and check
+             the JSON, pcapng, logs, summary and tar archive it produces.
   promisc-real-hw
              manual-only negative assertion on a real NIC: with promisc off, a
              foreign-MAC frame must NOT be captured. Requires
@@ -28,10 +49,13 @@ Scenarios:
              unverified (missing real hardware entry; D-008).
 
 There is no skip path. A scenario that cannot run on the platform fails the
-job and leaves its logs, pcapng and JSON in the artifacts directory. The cloud
-`promisc` scenario deliberately does not assert the real-NIC negative result;
-that assertion lives in `promisc-real-hw` and is marked unverified until it is
-run on real hardware.
+job and leaves its logs, pcapng and JSON in the artifacts directory. Every
+probe-written evidence file is asserted to be mode 0600 by the scenario and by
+the upload composite action; the e2e runner chowns root-owned files to the
+runner user before upload without widening any mode. The cloud `promisc`
+scenario deliberately does not assert the real-NIC negative result; that
+assertion lives in `promisc-real-hw` and is marked unverified until it is run
+on real hardware.
 
 Promisc platform acceptance matrix (D-008; user decision A, 2026-12-05):
   GitHub-hosted KVM/veth:
@@ -52,15 +76,20 @@ Promisc platform acceptance matrix (D-008; user decision A, 2026-12-05):
 """
 
 import argparse
+import hashlib
 import json
 import os
 import platform
 import re
 import resource
 import shutil
+import signal
+import stat
 import struct
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import traceback
 
@@ -108,15 +137,56 @@ def parse_fields(line):
 
 def write_json(path, payload):
     temporary = "{}.tmp.{}".format(path, os.getpid())
-    with open(temporary, "w", encoding="utf-8") as handle:
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+    )
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
         json.dump(payload, handle, indent=2, sort_keys=True)
         handle.write("\n")
     os.replace(temporary, path)
 
 
 def write_bytes(path, payload):
-    with open(path, "wb") as handle:
+    descriptor = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+        0o600,
+    )
+    with os.fdopen(descriptor, "wb") as handle:
+        os.fchmod(handle.fileno(), 0o600)
         handle.write(payload)
+
+
+def assert_file_mode(path, expected, label):
+    check(os.path.exists(path), "{} does not exist: {}".format(label, path))
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    check(
+        mode == expected,
+        "{} {} has mode 0o{:o}, expected 0o{:o}; evidence must not be widened".format(
+            label, path, mode, expected
+        ),
+    )
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def open_private_log(path):
+    descriptor = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+        0o600,
+    )
+    os.fchmod(descriptor, 0o600)
+    return os.fdopen(descriptor, "w", encoding="utf-8")
 
 
 def read_text(path):
@@ -258,10 +328,13 @@ def payload_for(sequence, length):
 class Context:
     def __init__(self, args):
         self.probe = os.path.abspath(args.probe)
+        self.selfcheck_probe = os.path.abspath(args.selfcheck_probe or args.probe)
         self.probe_style = args.probe_style
         self.artifacts = os.path.abspath(args.artifacts)
         self.os_label = args.os_label
         self.suffix = "{:04x}".format(os.getpid() & 0xFFFF)
+        self.package_tar = args.package_tar
+        self.package_sha256 = args.package_sha256
         self.real_hw_iface = args.real_hw_iface
         self.real_hw_inject_iface = args.real_hw_inject_iface
         self.real_hw_timeout = args.real_hw_timeout
@@ -396,7 +469,7 @@ class CaptureProcess:
         command.extend(arguments)
         print("+ {}".format(" ".join(command)), flush=True)
         self.log_path = log_path
-        self.handle = open(log_path, "w", encoding="utf-8")
+        self.handle = open_private_log(log_path)
         self.process = subprocess.Popen(
             command, stdout=self.handle, stderr=subprocess.STDOUT
         )
@@ -440,6 +513,17 @@ class CaptureProcess:
         if not self.handle.closed:
             self.handle.close()
 
+    def send_signal(self, signum):
+        check(
+            self.process.poll() is None,
+            "cannot send signal {}: probe already exited".format(signum),
+        )
+        self.process.send_signal(signum)
+
+    @property
+    def pid(self):
+        return self.process.pid
+
 
 class HelperProcess:
     """net_helper.py running as a separate process (host or netns)."""
@@ -448,7 +532,7 @@ class HelperProcess:
         command = [sys.executable, NET_HELPER] + arguments
         print("+ {}".format(" ".join(command)), flush=True)
         self.log_path = log_path
-        self.handle = open(log_path, "w", encoding="utf-8")
+        self.handle = open_private_log(log_path)
         self.process = subprocess.Popen(
             command, stdout=self.handle, stderr=subprocess.STDOUT
         )
@@ -627,6 +711,66 @@ def first_divergence(expected, actual):
     return "none"
 
 
+def process_state(pid):
+    """Return the kernel state letter from /proc/<pid>/status (T is stopped)."""
+    text = read_text("/proc/{}/status".format(pid))
+    for line in text.splitlines():
+        if line.startswith("State:"):
+            return line.split()[1]
+    return None
+
+
+def wait_process_state(pid, expected, timeout, description):
+    return wait_until(
+        lambda: process_state(pid) == expected,
+        timeout,
+        "{} (state {})".format(description, expected),
+    )
+
+
+def xdp_program_attached(iface):
+    """Return (attached, ip output) using iproute2's XDP flag reporting."""
+    output = run(["ip", "-o", "link", "show", "dev", iface]).stdout
+    return "prog/xdp" in output, output
+
+
+def assert_xdp_detached(iface, label):
+    attached, output = xdp_program_attached(iface)
+    check(
+        not attached,
+        "{}: an XDP program is still attached to {} after the probe exited:\n{}".format(
+            label, iface, output
+        ),
+    )
+
+
+def assert_evidence_modes(paths):
+    for label, path in paths:
+        assert_file_mode(path, 0o600, label)
+
+
+def send_raw_burst(context, topology, frame_path, count, interval=0.0):
+    arguments = [
+        "ip",
+        "netns",
+        "exec",
+        topology.ns,
+        sys.executable,
+        NET_HELPER,
+        "send-raw",
+        "--iface",
+        topology.ns_if,
+        "--frame-file",
+        frame_path,
+        "--count",
+        str(count),
+    ]
+    if interval:
+        arguments.extend(["--interval", "{:.4f}".format(interval)])
+    return run(arguments)
+
+
+
 def disable_vlan_offload(context, topology):
     ends = [
         ([], topology.host_if),
@@ -791,6 +935,8 @@ def scenario_capture(context):
 
         capture_result = verify_udp_capture(output, UDP_COUNT)
         tcpdump_open_check(output, UDP_COUNT)
+        assert_file_mode(output, 0o600, "capture pcapng")
+        assert_file_mode(context.art("capture-1000.log"), 0o600, "capture log")
 
         return {
             "mode": mode,
@@ -920,6 +1066,8 @@ def scenario_vlan(context):
             ),
         )
         tcpdump_open_check(output, 1)
+        assert_file_mode(output, 0o600, "frame pcapng")
+        assert_file_mode(context.art("vlan.log"), 0o600, "VLAN capture log")
         return {
             "mode": fields.get("mode"),
             "frame_bytes": len(frame),
@@ -1060,6 +1208,8 @@ def scenario_jumbo(context):
             "jumbo frame content differs from the transmitted frame",
         )
         tcpdump_open_check(output, 1)
+        assert_file_mode(output, 0o600, "frame pcapng")
+        assert_file_mode(context.art("jumbo.log"), 0o600, "jumbo capture log")
         return {
             "mode": fields.get("mode"),
             "frame_bytes": len(frame),
@@ -1282,6 +1432,14 @@ def scenario_promisc(context):
             not promisc_enabled(topology.host_if),
             "promisc was not restored after the --no-promisc capture exit on "
             "{}".format(topology.host_if),
+        )
+        assert_evidence_modes(
+            [
+                ("promisc-on pcapng", output_on),
+                ("promisc-off pcapng", output_off),
+                ("promisc-on log", context.art("promisc-on.log")),
+                ("promisc-off log", context.art("promisc-off.log")),
+            ]
         )
 
         return {
@@ -1567,6 +1725,7 @@ def scenario_selfcheck(context):
 
         with open(report_path, "r", encoding="utf-8") as handle:
             report = json.load(handle)
+        assert_file_mode(report_path, 0o600, "selfcheck JSON")
 
         check(
             report.get("schema_version") == "0.1-poc",
@@ -1701,6 +1860,1239 @@ def scenario_selfcheck(context):
         topology.destroy()
 
 
+def run_selfcheck_report(context, iface, report_path, log_path=None):
+    command = [
+        context.selfcheck_probe,
+        "selfcheck",
+        "--iface",
+        iface,
+        "--json",
+        report_path,
+    ]
+    if log_path is None:
+        run(command)
+    else:
+        handle = open_private_log(log_path)
+        try:
+            result = subprocess.run(
+                command, stdout=handle, stderr=subprocess.STDOUT, text=True
+            )
+        finally:
+            handle.close()
+        check(
+            result.returncode == 0,
+            "selfcheck exited with code {}; log:\n{}".format(
+                result.returncode, read_text(log_path)
+            ),
+        )
+    with open(report_path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def assert_selfcheck_attach_roundtrip(context, iface, report_path, label):
+    """Prove no stale XDP program remains by attaching/detaching again."""
+    report = run_selfcheck_report(context, iface, report_path)
+    details = report.get("xdp_details", {})
+    check(
+        details.get("attach_succeeded") is True,
+        "{}: selfcheck could not attach a fresh XDP program; an earlier probe "
+        "may have left one attached: mode={!r} reason={!r}".format(
+            label, report.get("xdp_mode"), details.get("reason")
+        ),
+    )
+    check(
+        details.get("attached_and_detached") is True,
+        "{}: selfcheck could not detach its fresh XDP program: {!r}".format(
+            label, details
+        ),
+    )
+    assert_file_mode(report_path, 0o600, "{} selfcheck JSON".format(label))
+    return report
+
+
+def scenario_permissions(context):
+    """Stat every probe-written evidence file: modes must be exactly 0600."""
+    topology = VethTopology(context, "pm", mtu=1500)
+    capture = None
+    try:
+        topology.create()
+        output = context.art("permissions.pcapng")
+        capture_log = context.art("permissions.log")
+        capture = CaptureProcess(
+            context,
+            [
+                "--iface",
+                topology.host_if,
+                "--output",
+                output,
+                "--count",
+                "0",
+                "--timeout",
+                "1",
+                "--snaplen",
+                "9000",
+            ],
+            capture_log,
+        )
+        capture.wait_startup(30)
+        code = capture.wait(30)
+        check(code == 0, "permissions capture exited with code {}".format(code))
+        summary = summary_from_log(capture.log())
+        check(
+            summary is not None and summary.get("reason") == "timeout",
+            "permissions capture did not finish by timeout:\n{}".format(
+                capture.log()
+            ),
+        )
+        info = parse_pcapng(output)
+        check(info["has_shb"] and len(info["packets"]) == 0, "permissions pcapng is not valid")
+
+        selfcheck_json = context.art("permissions-selfcheck.json")
+        selfcheck_log = context.art("permissions-selfcheck.log")
+        report = run_selfcheck_report(
+            context, topology.host_if, selfcheck_json, selfcheck_log
+        )
+        check(
+            report.get("xdp_mode") in ("native", "generic"),
+            "permissions selfcheck did not attach XDP: {!r}".format(
+                report.get("xdp_mode")
+            ),
+        )
+
+        assert_evidence_modes(
+            [
+                ("pcapng", output),
+                ("capture log", capture_log),
+                ("selfcheck JSON", selfcheck_json),
+                ("selfcheck log", selfcheck_log),
+            ]
+        )
+        return {
+            "pcapng_mode": "0600",
+            "selfcheck_json_mode": "0600",
+            "capture_log_mode": "0600",
+            "selfcheck_log_mode": "0600",
+            "packets": 0,
+            "xdp_mode": report.get("xdp_mode"),
+        }
+    finally:
+        if capture is not None:
+            capture.stop()
+        topology.destroy()
+
+
+def scenario_signals(context):
+    """SIGINT/SIGTERM: finalise pcapng, reason=signal, exit 0, clean up flags."""
+    topology = VethTopology(context, "sg", mtu=1500)
+    receiver = None
+    capture = None
+    try:
+        topology.create()
+        frame = ethernet_frame(
+            HOST_MAC,
+            NS_MAC,
+            VLAN_ETHERTYPE,
+            b"NSMBSIGNAL" + bytes(index & 0xFF for index in range(80)),
+        )
+        frame_path = context.art("signals.frame.bin")
+        write_bytes(frame_path, frame)
+        results = {}
+
+        for tag, signum in (("sigint", signal.SIGINT), ("sigterm", signal.SIGTERM)):
+            output = context.art("signals-{}.pcapng".format(tag))
+            capture_log = context.art("signals-{}.log".format(tag))
+            receiver_json = context.art("signals-{}.receiver.json".format(tag))
+            ready = context.art("signals-{}.receiver.ready".format(tag))
+
+            receiver = HelperProcess(
+                context,
+                [
+                    "recv-raw",
+                    "--iface",
+                    topology.host_if,
+                    "--ethertype",
+                    hex(VLAN_ETHERTYPE),
+                    "--count",
+                    "5",
+                    "--timeout",
+                    "30",
+                    "--out",
+                    receiver_json,
+                    "--ready-file",
+                    ready,
+                ],
+                context.art("signals-{}.receiver.log".format(tag)),
+            )
+            receiver.wait_ready(ready, 20)
+
+            capture = CaptureProcess(
+                context,
+                [
+                    "--iface",
+                    topology.host_if,
+                    "--output",
+                    output,
+                    "--count",
+                    "1000",
+                    "--timeout",
+                    "60",
+                    "--snaplen",
+                    "9000",
+                ],
+                capture_log,
+            )
+            startup = capture.wait_startup(30)
+            fields = parse_fields(startup)
+            check(
+                fields.get("mode") in ("native", "generic"),
+                "{} startup reported mode {!r}: {}".format(
+                    tag, fields.get("mode"), startup
+                ),
+            )
+            check(
+                fields.get("promisc") == "on",
+                "{} capture did not enable promisc: {}".format(tag, startup),
+            )
+
+            send_raw_burst(context, topology, frame_path, 5)
+            receiver_code = receiver.wait(30)
+            check(
+                receiver_code == 0,
+                "{}: the peer did not receive all 5 frames before the signal; "
+                "XDP must PASS:\n{}".format(tag, receiver.log()),
+            )
+
+            capture.send_signal(signum)
+            code = capture.wait(30)
+            log = capture.log()
+            check(code == 0, "{} capture exited with code {}:\n{}".format(tag, code, log))
+            summary = summary_from_log(log)
+            check(summary is not None, "{} has no capture_complete:\n{}".format(tag, log))
+            check(
+                summary.get("reason") == "signal",
+                "{} stopped for reason {!r}, expected signal:\n{}".format(
+                    tag, summary.get("reason"), log
+                ),
+            )
+            check(
+                summary.get("packets") == "5",
+                "{} wrote {} packets, expected 5:\n{}".format(
+                    tag, summary.get("packets"), log
+                ),
+            )
+            check(
+                summary.get("drops") == "0",
+                "{} reported drops={}, expected 0:\n{}".format(
+                    tag, summary.get("drops"), log
+                ),
+            )
+
+            info = parse_pcapng(output)
+            check(
+                len(info["packets"]) == 5,
+                "{} pcapng contains {} packets, expected 5".format(
+                    tag, len(info["packets"])
+                ),
+            )
+            for index, packet in enumerate(info["packets"]):
+                check(
+                    packet["data"] == frame,
+                    "{} pcapng record {} differs from the sent frame".format(tag, index),
+                )
+                check(
+                    packet["captured_len"] == len(frame)
+                    and packet["original_len"] == len(frame),
+                    "{} pcapng record {} lengths differ from {}".format(
+                        tag, index, len(frame)
+                    ),
+                )
+            tcpdump_open_check(output, 5)
+
+            check(
+                not promisc_enabled(topology.host_if),
+                "{}: promisc was not restored after the signal exit".format(tag),
+            )
+            assert_xdp_detached(topology.host_if, tag)
+            assert_selfcheck_attach_roundtrip(
+                context,
+                topology.host_if,
+                context.art("signals-{}-after-selfcheck.json".format(tag)),
+                tag,
+            )
+            assert_evidence_modes(
+                [
+                    ("{} pcapng".format(tag), output),
+                    ("{} capture log".format(tag), capture_log),
+                ]
+            )
+            results[tag] = {
+                "signal": signum,
+                "reason": summary.get("reason"),
+                "packets": 5,
+                "exit_code": code,
+                "promisc_restored": True,
+                "xdp_detached": True,
+            }
+            capture = None
+            receiver = None
+
+        return results
+    finally:
+        if capture is not None:
+            capture.stop()
+        if receiver is not None:
+            receiver.stop()
+        topology.destroy()
+
+
+def scenario_snaplen(context):
+    """`--snaplen 64` truncates; `65535` proves the config map reached eBPF.
+
+    With a 20,000-byte frame and `--snaplen 65535`, a missing config-map write
+    would fall back to the eBPF default (9000) and the pcapng capture length
+    would be 9000. Seeing 20000 therefore proves the userspace value reached
+    the eBPF `config` map, not just the pcapng interface metadata.
+    """
+    topology = VethTopology(context, "sn", mtu=21000)
+    receiver = None
+    capture = None
+    try:
+        topology.create()
+        cases = [
+            {"tag": "64", "snaplen": 64, "frame_len": 9000, "captured": 64},
+            {
+                "tag": "65535",
+                "snaplen": 65535,
+                "frame_len": 20000,
+                "captured": 20000,
+            },
+        ]
+        results = []
+        for case in cases:
+            tag = case["tag"]
+            frame_len = case["frame_len"]
+            payload = b"NSMBSNAP" + bytes(
+                (index & 0xFF) for index in range(frame_len - 14 - 8)
+            )
+            frame = ethernet_frame(HOST_MAC, NS_MAC, VLAN_ETHERTYPE, payload)
+            check(
+                len(frame) == frame_len,
+                "internal error: snaplen frame is {} bytes, expected {}".format(
+                    len(frame), frame_len
+                ),
+            )
+            frame_path = context.art("snaplen-{}.frame.bin".format(tag))
+            write_bytes(frame_path, frame)
+
+            output = context.art("snaplen-{}.pcapng".format(tag))
+            capture_log = context.art("snaplen-{}.log".format(tag))
+            receiver_json = context.art("snaplen-{}.receiver.json".format(tag))
+            ready = context.art("snaplen-{}.receiver.ready".format(tag))
+            receiver = HelperProcess(
+                context,
+                [
+                    "recv-raw",
+                    "--iface",
+                    topology.host_if,
+                    "--ethertype",
+                    hex(VLAN_ETHERTYPE),
+                    "--count",
+                    "1",
+                    "--timeout",
+                    "60",
+                    "--out",
+                    receiver_json,
+                    "--ready-file",
+                    ready,
+                ],
+                context.art("snaplen-{}.receiver.log".format(tag)),
+            )
+            receiver.wait_ready(ready, 20)
+
+            capture = CaptureProcess(
+                context,
+                [
+                    "--iface",
+                    topology.host_if,
+                    "--output",
+                    output,
+                    "--count",
+                    "1",
+                    "--timeout",
+                    "60",
+                    "--snaplen",
+                    str(case["snaplen"]),
+                ],
+                capture_log,
+            )
+            startup = capture.wait_startup(30)
+            check(
+                "snaplen={}".format(case["snaplen"]) in startup,
+                "snaplen {} startup line does not report the requested value: "
+                "{}".format(case["snaplen"], startup),
+            )
+            send_raw_in_namespace(context, topology, frame_path)
+            code = capture.wait(60)
+            log = capture.log()
+            check(
+                code == 0,
+                "snaplen {} capture exited with code {}:\n{}".format(tag, code, log),
+            )
+            receiver_code = receiver.wait(60)
+            check(
+                receiver_code == 0,
+                "snaplen {} frame did not reach the peer; XDP must PASS:\n{}".format(
+                    tag, receiver.log()
+                ),
+            )
+            summary = summary_from_log(log)
+            check(
+                summary is not None and summary.get("packets") == "1",
+                "snaplen {} summary is not packets=1:\n{}".format(tag, log),
+            )
+            info = parse_pcapng(output)
+            check(
+                info["interfaces"][0]["snaplen"] == case["snaplen"],
+                "snaplen {} pcapng IDB reports {}, expected {}".format(
+                    tag, info["interfaces"][0]["snaplen"], case["snaplen"]
+                ),
+            )
+            check(
+                len(info["packets"]) == 1,
+                "snaplen {} pcapng contains {} packets, expected 1".format(
+                    tag, len(info["packets"])
+                ),
+            )
+            packet = info["packets"][0]
+            check(
+                packet["captured_len"] == case["captured"],
+                "snaplen {} captured_len is {}, expected {}".format(
+                    tag, packet["captured_len"], case["captured"]
+                ),
+            )
+            check(
+                packet["original_len"] == frame_len,
+                "snaplen {} original_len is {}, expected {}".format(
+                    tag, packet["original_len"], frame_len
+                ),
+            )
+            check(
+                packet["data"] == frame[: case["captured"]],
+                "snaplen {} captured bytes differ from the transmitted frame".format(
+                    tag
+                ),
+            )
+            tcpdump_open_check(output, 1)
+            assert_evidence_modes(
+                [
+                    ("snaplen {} pcapng".format(tag), output),
+                    ("snaplen {} capture log".format(tag), capture_log),
+                ]
+            )
+            results.append(
+                {
+                    "snaplen": case["snaplen"],
+                    "frame_bytes": frame_len,
+                    "captured_len": packet["captured_len"],
+                    "original_len": packet["original_len"],
+                    "config_map_proved": case["snaplen"] == 65535,
+                }
+            )
+            capture = None
+            receiver = None
+        return {"cases": results}
+    finally:
+        if capture is not None:
+            capture.stop()
+        if receiver is not None:
+            receiver.stop()
+        topology.destroy()
+
+
+def scenario_ring_overflow(context):
+    """Stop userspace with SIGSTOP, fill the ring, then verify honest drops.
+
+    The eBPF program keeps running while the userspace process is stopped.
+    Jumbo frames use the 65551-byte ring slot, so 300 frames overflow the 8 MiB
+    ring deterministically. Every original frame must still reach the peer
+    (XDP_PASS), the pcapng must contain exactly the records that were copied,
+    and `captured + kernel_drops` must equal the number of frames sent.
+    """
+    sent_count = 300
+    topology = VethTopology(context, "ro", mtu=9000)
+    receiver = None
+    capture = None
+    try:
+        topology.create()
+        payload = b"NSMBRING" + bytes(index & 0xFF for index in range(9000 - 14 - 8))
+        frame = ethernet_frame(HOST_MAC, NS_MAC, VLAN_ETHERTYPE, payload)
+        check(len(frame) == 9000, "internal error: ring frame is {} bytes".format(len(frame)))
+        frame_path = context.art("ring-overflow.frame.bin")
+        write_bytes(frame_path, frame)
+
+        output = context.art("ring-overflow.pcapng")
+        capture_log = context.art("ring-overflow.log")
+        receiver_json = context.art("ring-overflow.receiver.json")
+        ready = context.art("ring-overflow.receiver.ready")
+
+        receiver = HelperProcess(
+            context,
+            [
+                "recv-raw",
+                "--iface",
+                topology.host_if,
+                "--ethertype",
+                hex(VLAN_ETHERTYPE),
+                "--count",
+                str(sent_count),
+                "--timeout",
+                "60",
+                "--out",
+                receiver_json,
+                "--ready-file",
+                ready,
+            ],
+            context.art("ring-overflow.receiver.log"),
+        )
+        receiver.wait_ready(ready, 20)
+
+        capture = CaptureProcess(
+            context,
+            [
+                "--iface",
+                topology.host_if,
+                "--output",
+                output,
+                "--count",
+                "1000000",
+                "--timeout",
+                "60",
+                "--snaplen",
+                "9000",
+            ],
+            capture_log,
+        )
+        capture.wait_startup(30)
+
+        # Stop the userspace consumer without touching the kernel XDP program.
+        capture.send_signal(signal.SIGSTOP)
+        wait_process_state(capture.pid, "T", 10, "probe to stop for overflow")
+        send_raw_burst(context, topology, frame_path, sent_count)
+
+        receiver_code = receiver.wait(60)
+        check(
+            receiver_code == 0,
+            "ring overflow: the peer did not receive all {} original frames; "
+            "XDP must PASS:\n{}".format(sent_count, receiver.log()),
+        )
+
+        capture.send_signal(signal.SIGCONT)
+        wait_until(
+            lambda: process_state(capture.pid) != "T",
+            10,
+            "probe to resume after overflow",
+        )
+        capture.send_signal(signal.SIGINT)
+        code = capture.wait(60)
+        log = capture.log()
+        check(code == 0, "ring-overflow capture exited with code {}:\n{}".format(code, log))
+        summary = summary_from_log(log)
+        check(summary is not None, "ring-overflow has no capture_complete:\n{}".format(log))
+        check(
+            summary.get("reason") == "signal",
+            "ring-overflow reason is {!r}, expected signal:\n{}".format(
+                summary.get("reason"), log
+            ),
+        )
+        check(
+            summary.get("user_drops") == "0",
+            "ring-overflow reported user_drops={}, expected 0:\n{}".format(
+                summary.get("user_drops"), log
+            ),
+        )
+        kernel_drops = int(summary.get("kernel_drops", "-1"))
+        captured = int(summary.get("packets", "-1"))
+        check(
+            kernel_drops > 0,
+            "ring-overflow produced kernel_drops={}, expected > 0; the ring did "
+            "not overflow:\n{}".format(kernel_drops, log),
+        )
+        check(
+            captured + kernel_drops == sent_count,
+            "ring-overflow accounting is inconsistent: captured {} + kernel_drops "
+            "{} != sent {}:\n{}".format(captured, kernel_drops, sent_count, log),
+        )
+        check(
+            summary.get("drops") == str(kernel_drops),
+            "ring-overflow summary drops={} does not equal kernel_drops={}:\n{}".format(
+                summary.get("drops"), kernel_drops, log
+            ),
+        )
+
+        info = parse_pcapng(output)
+        check(
+            len(info["packets"]) == captured,
+            "ring-overflow pcapng contains {} packets but summary reports {}:\n{}".format(
+                len(info["packets"]), captured, log
+            ),
+        )
+        for index, packet in enumerate(info["packets"]):
+            check(
+                packet["data"] == frame,
+                "ring-overflow pcapng record {} differs from the sent frame".format(
+                    index
+                ),
+            )
+            check(
+                packet["captured_len"] == 9000 and packet["original_len"] == 9000,
+                "ring-overflow record {} lengths are {}/{}".format(
+                    index, packet["captured_len"], packet["original_len"]
+                ),
+            )
+        tcpdump_open_check(output, captured)
+        check(
+            not promisc_enabled(topology.host_if),
+            "ring-overflow: promisc was not restored after the signal exit",
+        )
+        assert_xdp_detached(topology.host_if, "ring-overflow")
+        assert_selfcheck_attach_roundtrip(
+            context,
+            topology.host_if,
+            context.art("ring-overflow-after-selfcheck.json"),
+            "ring-overflow",
+        )
+        assert_evidence_modes(
+            [
+                ("ring-overflow pcapng", output),
+                ("ring-overflow capture log", capture_log),
+            ]
+        )
+        return {
+            "sent": sent_count,
+            "captured": captured,
+            "kernel_drops": kernel_drops,
+            "receiver": sent_count,
+            "xdp_pass": True,
+            "reason": summary.get("reason"),
+        }
+    finally:
+        if capture is not None:
+            capture.stop()
+        if receiver is not None:
+            receiver.stop()
+        topology.destroy()
+
+
+EM_BPF = 0xF7
+ELF_MAGIC = b"\x7fELF"
+
+
+def embedded_ebpf_object_bounds(data):
+    """Locate the single relocatable eBPF object embedded in the probe binary."""
+    candidates = []
+    offset = 0
+    while True:
+        start = data.find(ELF_MAGIC, offset)
+        if start < 0:
+            break
+        if start + 64 <= len(data):
+            e_type = int.from_bytes(data[start + 16 : start + 18], "little")
+            e_machine = int.from_bytes(data[start + 18 : start + 20], "little")
+            if e_type == 1 and e_machine == EM_BPF:
+                section_offset = int.from_bytes(
+                    data[start + 0x28 : start + 0x30], "little"
+                )
+                section_entry_size = int.from_bytes(
+                    data[start + 0x3A : start + 0x3C], "little"
+                )
+                section_count = int.from_bytes(
+                    data[start + 0x3C : start + 0x3E], "little"
+                )
+                end = start + section_offset + section_entry_size * section_count
+                check(
+                    end <= len(data),
+                    "embedded eBPF object at {} ends past the binary ({} > {})".format(
+                        start, end, len(data)
+                    ),
+                )
+                candidates.append((start, end))
+        offset = start + 1
+    check(
+        len(candidates) == 1,
+        "expected exactly one embedded eBPF object in {}, found {}".format(
+            len(candidates)
+        ),
+    )
+    return candidates[0]
+
+
+def patch_embedded_object(source, destination, replacements, fixture_dir):
+    with open(source, "rb") as handle:
+        data = bytearray(handle.read())
+    start, end = embedded_ebpf_object_bounds(data)
+    region = bytes(data[start:end])
+    for old, new in replacements:
+        check(
+            len(old) == len(new),
+            "fixture replacement must keep BTF/string offsets stable: {!r} -> {!r}".format(
+                old, new
+            ),
+        )
+        count = region.count(old)
+        check(
+            count > 0,
+            "fixture target {!r} does not occur in the embedded eBPF object".format(
+                old
+            ),
+        )
+        region = region.replace(old, new)
+    data[start:end] = region
+    os.makedirs(fixture_dir, exist_ok=True)
+    os.chmod(fixture_dir, 0o700)
+    target = os.path.join(fixture_dir, os.path.basename(destination))
+    write_bytes(target, bytes(data))
+    os.chmod(target, 0o700)
+    check(
+        os.access(target, os.X_OK),
+        "patched probe fixture is not executable: {}".format(target),
+    )
+    return target
+
+
+def scenario_selfcheck_internal(context):
+    """Missing map/program inside the embedded object must be `unknown`.
+
+    The fixture is the real CI-built binary with a same-length rename inside
+    the embedded eBPF ELF string/BTF tables. No source file and no environment
+    hook is used; the probe's own `Internal` classification must win over an
+    `unsupported` platform claim, and the real reason must survive into JSON.
+    """
+    topology = VethTopology(context, "in", mtu=1500)
+    fixture_dir = tempfile.mkdtemp(prefix="nsmbit-internal-")
+    try:
+        topology.create()
+        cases = [
+            {
+                "tag": "missing-config-map",
+                "replacements": [(b"config", b"confix")],
+                "reason_needles": ("config", "missing"),
+            },
+            {
+                "tag": "missing-program",
+                "replacements": [(b"xdp_capture", b"xdp_capturX")],
+                "reason_needles": ("xdp_capture", "missing"),
+            },
+        ]
+        results = []
+        for case in cases:
+            tag = case["tag"]
+            binary = patch_embedded_object(
+                context.probe,
+                "nsmbit-probe-{}".format(tag),
+                case["replacements"],
+                fixture_dir,
+            )
+            report_path = context.art("selfcheck-internal-{}.json".format(tag))
+            report_log = context.art("selfcheck-internal-{}.log".format(tag))
+            handle = open_private_log(report_log)
+            try:
+                result = subprocess.run(
+                    [
+                        binary,
+                        "selfcheck",
+                        "--iface",
+                        topology.host_if,
+                        "--json",
+                        report_path,
+                    ],
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+            finally:
+                handle.close()
+            log = read_text(report_log)
+            check(
+                result.returncode == 0,
+                "{}: selfcheck exited with code {} (an existing iface with an "
+                "internal object error must still write JSON):\n{}".format(
+                    tag, result.returncode, log
+                ),
+            )
+            with open(report_path, "r", encoding="utf-8") as stream:
+                report = json.load(stream)
+            mode = report.get("xdp_mode")
+            check(
+                mode == "unknown",
+                "{}: xdp_mode is {!r}, expected 'unknown' for an internal eBPF "
+                "object error; 'unsupported' would blame the platform:\n{}".format(
+                    tag, mode, log
+                ),
+            )
+            details = report.get("xdp_details", {})
+            reason = details.get("reason") or ""
+            for needle in case["reason_needles"]:
+                check(
+                    needle in reason,
+                    "{}: xdp_details.reason {!r} does not contain {!r}\n{}".format(
+                        tag, reason, needle, log
+                    ),
+                )
+            check(
+                details.get("attach_succeeded") is False,
+                "{}: attach_succeeded must be false: {!r}".format(tag, details),
+            )
+            assert_file_mode(report_path, 0o600, "{} selfcheck JSON".format(tag))
+            assert_file_mode(report_log, 0o600, "{} selfcheck log".format(tag))
+            results.append(
+                {
+                    "case": tag,
+                    "xdp_mode": mode,
+                    "reason": reason,
+                    "segment": "internal",
+                }
+            )
+        return {"cases": results}
+    finally:
+        shutil.rmtree(fixture_dir, ignore_errors=True)
+        topology.destroy()
+
+
+def read_sha256_file(path, label):
+    text = read_text(path).strip()
+    fields = text.split()
+    check(bool(fields), "{} is empty: {}".format(label, path))
+    value = fields[0]
+    check(
+        re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None,
+        "{} does not start with a SHA256 hex digest: {!r}".format(label, text),
+    )
+    return value.lower()
+
+
+def check_package_members(tar_path):
+    expected_modes = {
+        "nsmbit-probe": 0o755,
+        "scripts/selfcheck/run-selfcheck.sh": 0o755,
+        "scripts/selfcheck/USAGE.md": 0o644,
+        "SHA256SUMS": 0o644,
+    }
+    with tarfile.open(tar_path, "r:gz") as archive:
+        members = archive.getmembers()
+        check(bool(members), "self-check package archive is empty")
+        top = members[0].name.split("/", 1)[0]
+        check(
+            all(member.name == top or member.name.startswith(top + "/") for member in members),
+            "self-check package members escape the top-level directory {}".format(top),
+        )
+        by_name = {}
+        for member in members:
+            relative = member.name[len(top) :].lstrip("/")
+            by_name[relative] = member
+        check(
+            "" in by_name and by_name[""].isdir(),
+            "self-check package is missing the top-level directory {}: {}".format(
+                top, sorted(by_name)
+            ),
+        )
+        expected_dirs = {"scripts", "scripts/selfcheck"}
+        expected_files = set(expected_modes)
+        check(
+            set(by_name) == {""} | expected_dirs | expected_files,
+            "self-check package contents are {!r}, expected exactly {!r}".format(
+                sorted(by_name), sorted({""} | expected_dirs | expected_files)
+            ),
+        )
+        for directory in expected_dirs:
+            check(
+                by_name[directory].isdir(),
+                "self-check package member {} must be a directory".format(directory),
+            )
+        for name, expected_mode in expected_modes.items():
+            member = by_name[name]
+            check(
+                member.isfile(),
+                "self-check package member {} must be a regular file".format(name),
+            )
+            actual = member.mode & 0o777
+            check(
+                actual == expected_mode,
+                "self-check package member {} has mode 0o{:o}, expected 0o{:o}".format(
+                    name, actual, expected_mode
+                ),
+            )
+        return top, {name: by_name[name].mode & 0o777 for name in expected_modes}
+
+
+def xdp_attached_quiet(iface):
+    """Poll `ip link` without printing every command into the CI log."""
+    result = subprocess.run(
+        ["ip", "-o", "link", "show", "dev", iface],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    return result.returncode == 0 and "prog/xdp" in result.stdout
+
+
+def wait_for_packaged_capture_attach(outdir, iface, process, log_path, timeout):
+    """Wait for the wrapper's selfcheck to finish, then for capture XDP attach.
+
+    The startup line is not used as the readiness signal because stdout goes
+    through tee and buffering must not decide when traffic starts. The
+    selfcheck JSON is written only after selfcheck's own attach/detach and
+    promisc restore; polling IFF/XDP after that distinguishes the long-lived
+    capture attach from the short selfcheck attach.
+    """
+    report_path = os.path.join(outdir, "selfcheck.json")
+
+    def selfcheck_finished():
+        if os.path.exists(report_path):
+            return True
+        if process.poll() is not None:
+            raise Failure(
+                "run-selfcheck.sh exited with code {} before writing {}:\n{}".format(
+                    process.returncode, report_path, read_text(log_path)
+                )
+            )
+        return False
+
+    wait_until(selfcheck_finished, timeout, "run-selfcheck selfcheck.json")
+
+    def capture_attached():
+        if process.poll() is not None:
+            raise Failure(
+                "run-selfcheck.sh exited with code {} before the capture XDP "
+                "attach:\n{}".format(process.returncode, read_text(log_path))
+            )
+        if xdp_attached_quiet(iface):
+            return True
+        # Fallback: the capture startup line is printed after attach. This
+        # covers iproute2 builds that do not expose prog/xdp on `ip -o link`.
+        for name in os.listdir(outdir):
+            if name.startswith(".capture.log."):
+                text = read_text(os.path.join(outdir, name))
+                if "backend=" in text and "mode=" in text:
+                    return True
+        return False
+
+    wait_until(capture_attached, timeout, "run-selfcheck capture XDP attach")
+
+
+def scenario_selfcheck_package(context):
+    """Run the delivered package through its documented wrapper on a veth."""
+    check(
+        bool(context.package_tar),
+        "selfcheck-package requires --package-tar from the CI packaging job",
+    )
+    check(
+        bool(context.package_sha256),
+        "selfcheck-package requires --package-sha256 from the CI packaging job",
+    )
+    package_tar = os.path.abspath(context.package_tar)
+    package_sha = os.path.abspath(context.package_sha256)
+    check(os.path.isfile(package_tar), "package archive is missing: {}".format(package_tar))
+    check(os.path.isfile(package_sha), "package SHA256 file is missing: {}".format(package_sha))
+
+    expected_tar_sha = read_sha256_file(package_sha, "package SHA256 file")
+    actual_tar_sha = sha256_file(package_tar)
+    check(
+        actual_tar_sha == expected_tar_sha,
+        "package archive SHA256 {} does not match published {}".format(
+            actual_tar_sha, expected_tar_sha
+        ),
+    )
+    top, package_modes = check_package_members(package_tar)
+
+    extract_dir = context.art("package-extracted")
+    os.makedirs(extract_dir, mode=0o700, exist_ok=True)
+    os.chmod(extract_dir, 0o700)
+    with tarfile.open(package_tar, "r:gz") as archive:
+        archive.extractall(extract_dir)
+    package_dir = os.path.join(extract_dir, top)
+    # The checksum file is relative to the package root.
+    result = subprocess.run(
+        ["sha256sum", "-c", "SHA256SUMS"],
+        cwd=package_dir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    check(
+        result.returncode == 0,
+        "package SHA256SUMS verification failed:\n{}".format(result.stdout),
+    )
+    wrapper = os.path.join(package_dir, "scripts", "selfcheck", "run-selfcheck.sh")
+    assert_file_mode(wrapper, 0o755, "packaged run-selfcheck.sh")
+    assert_file_mode(os.path.join(package_dir, "nsmbit-probe"), 0o755, "packaged probe")
+
+    topology = VethTopology(context, "pk", mtu=9000)
+    receiver = None
+    wrapper_process = None
+    try:
+        topology.create()
+        frame = ethernet_frame(
+            HOST_MAC,
+            NS_MAC,
+            VLAN_ETHERTYPE,
+            b"NSMBPKG" + bytes(index & 0xFF for index in range(80)),
+        )
+        frame_path = context.art("selfcheck-package.frame.bin")
+        write_bytes(frame_path, frame)
+
+        outdir = context.art("selfcheck-run")
+        check(not os.path.exists(outdir), "selfcheck outdir already exists: {}".format(outdir))
+        wrapper_log = context.art("selfcheck-wrapper.log")
+        receiver_json = context.art("selfcheck-package.receiver.json")
+        ready = context.art("selfcheck-package.receiver.ready")
+
+        receiver = HelperProcess(
+            context,
+            [
+                "recv-raw",
+                "--iface",
+                topology.host_if,
+                "--ethertype",
+                hex(VLAN_ETHERTYPE),
+                "--count",
+                "100",
+                "--timeout",
+                "40",
+                "--out",
+                receiver_json,
+                "--ready-file",
+                ready,
+            ],
+            context.art("selfcheck-package.receiver.log"),
+        )
+        receiver.wait_ready(ready, 20)
+
+        wrapper_handle = open_private_log(wrapper_log)
+        wrapper_process = subprocess.Popen(
+            [wrapper, topology.host_if, outdir],
+            cwd=package_dir,
+            stdout=wrapper_handle,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            wait_for_packaged_capture_attach(
+                outdir, topology.host_if, wrapper_process, wrapper_log, 60
+            )
+            print(
+                "[INFO] run-selfcheck capture XDP is attached on {}".format(
+                    topology.host_if
+                ),
+                flush=True,
+            )
+            send_raw_burst(context, topology, frame_path, 100)
+            receiver_code = receiver.wait(40)
+            check(
+                receiver_code == 0,
+                "selfcheck package: the peer did not receive all 100 frames; XDP "
+                "must PASS:\n{}".format(receiver.log()),
+            )
+            wrapper_code = wrapper_process.wait(timeout=60)
+        finally:
+            if wrapper_process.poll() is None:
+                wrapper_process.kill()
+                wrapper_process.wait()
+            wrapper_handle.close()
+        check(
+            wrapper_code == 0,
+            "run-selfcheck.sh exited with code {}:\n{}".format(
+                wrapper_code, read_text(wrapper_log)
+            ),
+        )
+
+        selfcheck_json = os.path.join(outdir, "selfcheck.json")
+        selfcheck_log = os.path.join(outdir, "selfcheck.log")
+        capture_pcapng = os.path.join(outdir, "capture.pcapng")
+        capture_log = os.path.join(outdir, "capture.log")
+        summary_path = os.path.join(outdir, "summary.txt")
+        archive_path = outdir + ".tar.gz"
+        for label, path in (
+            ("selfcheck.json", selfcheck_json),
+            ("selfcheck.log", selfcheck_log),
+            ("capture.pcapng", capture_pcapng),
+            ("capture.log", capture_log),
+            ("summary.txt", summary_path),
+            ("archive", archive_path),
+        ):
+            check(os.path.exists(path), "run-selfcheck output is missing {}: {}".format(label, path))
+            assert_file_mode(path, 0o600, "run-selfcheck {}".format(label))
+        assert_file_mode(outdir, 0o700, "run-selfcheck output directory")
+        assert_file_mode(wrapper_log, 0o600, "run-selfcheck wrapper log")
+
+        summary = {}
+        for line in read_text(summary_path).splitlines():
+            key, _, value = line.partition("=")
+            summary[key.strip()] = value.strip()
+        check(
+            summary.get("selfcheck_rc") == "0",
+            "run-selfcheck summary selfcheck_rc={!r}".format(summary.get("selfcheck_rc")),
+        )
+        check(
+            summary.get("capture_rc") == "0",
+            "run-selfcheck summary capture_rc={!r}".format(summary.get("capture_rc")),
+        )
+        check(
+            summary.get("iface") == topology.host_if,
+            "run-selfcheck summary iface={!r}, expected {!r}".format(
+                summary.get("iface"), topology.host_if
+            ),
+        )
+        check(
+            "archive={}".format(archive_path) in read_text(wrapper_log),
+            "run-selfcheck did not report archive={} in its log:\n{}".format(
+                archive_path, read_text(wrapper_log)
+            ),
+        )
+
+        with open(selfcheck_json, "r", encoding="utf-8") as stream:
+            report = json.load(stream)
+        check(report.get("schema_version") == "0.1-poc", "package selfcheck schema")
+        check(report.get("iface") == topology.host_if, "package selfcheck iface")
+        check(report.get("driver") == "veth", "package selfcheck driver")
+        check(report.get("mtu") == 9000, "package selfcheck mtu")
+        check(report.get("promisc") is True, "package selfcheck promisc")
+        check(
+            report.get("promisc_details", {}).get("restored") is True,
+            "package selfcheck did not restore promisc",
+        )
+        check(
+            report.get("xdp_mode") in ("native", "generic"),
+            "package selfcheck xdp_mode={!r}".format(report.get("xdp_mode")),
+        )
+        check(
+            report.get("xdp_details", {}).get("attach_succeeded") is True,
+            "package selfcheck did not attach XDP: {!r}".format(report.get("xdp_details")),
+        )
+        check(
+            report.get("xdp_details", {}).get("attached_and_detached") is True,
+            "package selfcheck did not detach XDP: {!r}".format(report.get("xdp_details")),
+        )
+
+        capture_summary = summary_from_log(read_text(capture_log))
+        check(capture_summary is not None, "capture.log has no capture_complete")
+        startup_lines = [
+            line
+            for line in read_text(capture_log).splitlines()
+            if "backend=" in line and "mode=" in line
+        ]
+        check(
+            len(startup_lines) == 1,
+            "capture.log must contain exactly one backend=... mode=... startup "
+            "line, found {!r}".format(startup_lines),
+        )
+        check(
+            capture_summary.get("packets") == "100",
+            "run-selfcheck capture wrote {} packets, expected 100:\n{}".format(
+                capture_summary.get("packets"), read_text(capture_log)
+            ),
+        )
+        check(
+            capture_summary.get("reason") == "timeout",
+            "run-selfcheck capture reason={!r}, expected timeout (100 < count 1000)".format(
+                capture_summary.get("reason")
+            ),
+        )
+        check(
+            capture_summary.get("drops") == "0",
+            "run-selfcheck capture drops={}, expected 0".format(
+                capture_summary.get("drops")
+            ),
+        )
+
+        info = parse_pcapng(capture_pcapng)
+        check(
+            len(info["packets"]) == 100,
+            "run-selfcheck pcapng contains {} packets, expected 100".format(
+                len(info["packets"])
+            ),
+        )
+        check(
+            info["interfaces"][0]["snaplen"] == 9000,
+            "run-selfcheck pcapng snaplen is {}".format(info["interfaces"][0]["snaplen"]),
+        )
+        for index, packet in enumerate(info["packets"]):
+            check(
+                packet["data"] == frame,
+                "run-selfcheck pcapng record {} differs from the sent frame".format(index),
+            )
+            check(
+                packet["captured_len"] == len(frame)
+                and packet["original_len"] == len(frame),
+                "run-selfcheck record {} lengths are {}/{}".format(
+                    index, packet["captured_len"], packet["original_len"]
+                ),
+            )
+        tcpdump_open_check(capture_pcapng, 100)
+
+        # The archive must contain the same evidence with owner-only modes.
+        with tarfile.open(archive_path, "r:gz") as archive:
+            members = archive.getmembers()
+            base = os.path.basename(outdir)
+            expected = {
+                base: 0o700,
+                base + "/selfcheck.json": 0o600,
+                base + "/selfcheck.log": 0o600,
+                base + "/capture.pcapng": 0o600,
+                base + "/capture.log": 0o600,
+                base + "/summary.txt": 0o600,
+            }
+            found = {member.name.rstrip("/"): member for member in members}
+            check(
+                set(found) == set(expected),
+                "run-selfcheck archive members are {!r}, expected {!r}".format(
+                    sorted(found), sorted(expected)
+                ),
+            )
+            for name, expected_mode in expected.items():
+                actual = found[name].mode & 0o777
+                check(
+                    actual == expected_mode,
+                    "run-selfcheck archive member {} has mode 0o{:o}, expected "
+                    "0o{:o}".format(name, actual, expected_mode),
+                )
+            archive_extract = context.art("selfcheck-archive-extracted")
+            os.makedirs(archive_extract, mode=0o700, exist_ok=True)
+            os.chmod(archive_extract, 0o700)
+            archive.extractall(archive_extract)
+        archived_json = os.path.join(archive_extract, base, "selfcheck.json")
+        archived_pcapng = os.path.join(archive_extract, base, "capture.pcapng")
+        with open(archived_json, "r", encoding="utf-8") as stream:
+            check(
+                json.load(stream) == report,
+                "archived selfcheck.json differs from the live report",
+            )
+        check(
+            parse_pcapng(archived_pcapng)["packets"] == info["packets"],
+            "archived pcapng differs from the live capture",
+        )
+
+        return {
+            "package": os.path.basename(package_tar),
+            "package_sha256": actual_tar_sha,
+            "package_members": package_modes,
+            "wrapper_exit": wrapper_code,
+            "selfcheck_rc": summary.get("selfcheck_rc"),
+            "capture_rc": summary.get("capture_rc"),
+            "xdp_mode": report.get("xdp_mode"),
+            "driver": report.get("driver"),
+            "capture_packets": 100,
+            "archive": os.path.basename(archive_path),
+            "archive_members": sorted(expected),
+            "modes": "0600 (0700 directory)",
+        }
+    finally:
+        if wrapper_process is not None and wrapper_process.poll() is None:
+            wrapper_process.kill()
+            wrapper_process.wait()
+        if receiver is not None:
+            receiver.stop()
+        topology.destroy()
+
+
 SCENARIOS = {
     "capture": scenario_capture,
     "vlan": scenario_vlan,
@@ -1708,6 +3100,12 @@ SCENARIOS = {
     "promisc": scenario_promisc,
     "promisc-real-hw": scenario_promisc_real_hw,
     "selfcheck": scenario_selfcheck,
+    "permissions": scenario_permissions,
+    "signals": scenario_signals,
+    "snaplen": scenario_snaplen,
+    "ring-overflow": scenario_ring_overflow,
+    "selfcheck-internal": scenario_selfcheck_internal,
+    "selfcheck-package": scenario_selfcheck_package,
 }
 
 
@@ -1724,7 +3122,18 @@ def prepare_host():
 
 def build_parser():
     parser = argparse.ArgumentParser(description="nsmBit veth/netns end-to-end tests")
-    parser.add_argument("--probe", required=True, help="path to the probe binary")
+    parser.add_argument(
+        "--probe",
+        required=True,
+        help="path to the probe binary under test",
+    )
+    parser.add_argument(
+        "--selfcheck-probe",
+        help=(
+            "binary used by scenarios that need the `selfcheck` subcommand; "
+            "defaults to --probe (required when --probe is a flattened PoC)"
+        ),
+    )
     parser.add_argument(
         "--probe-style",
         choices=("subcommand", "flattened"),
@@ -1732,6 +3141,14 @@ def build_parser():
         help="'subcommand' for nsmbit-probe, 'flattened' for the poc-* binaries",
     )
     parser.add_argument("--artifacts", required=True, help="artifact directory")
+    parser.add_argument(
+        "--package-tar",
+        help="self-check package archive built by the packaging CI job",
+    )
+    parser.add_argument(
+        "--package-sha256",
+        help="published SHA256 file for --package-tar",
+    )
     parser.add_argument(
         "--scenario",
         action="append",
@@ -1790,12 +3207,22 @@ def main():
             file=sys.stderr,
         )
         return 2
+    selfcheck_probe = args.selfcheck_probe or args.probe
+    if not os.path.isfile(selfcheck_probe) or not os.access(selfcheck_probe, os.X_OK):
+        print(
+            "error: selfcheck probe binary is missing or not executable: {}".format(
+                selfcheck_probe
+            ),
+            file=sys.stderr,
+        )
+        return 2
 
     # promisc-real-hw is deliberately not in the default list: it is the
     # manual real-NIC negative assertion behind NSMBIT_REAL_HW=1 (D-008) and
     # must not be reported as a cloud result.
     scenarios = args.scenarios or ["capture", "vlan", "jumbo", "selfcheck", "promisc"]
-    os.makedirs(args.artifacts, exist_ok=True)
+    os.makedirs(args.artifacts, mode=0o700, exist_ok=True)
+    os.chmod(args.artifacts, 0o700)
     context = Context(args)
     prepare_host()
 

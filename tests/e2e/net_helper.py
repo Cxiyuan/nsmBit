@@ -141,14 +141,21 @@ def send_raw(args):
         frame = handle.read()
     sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
     sock.bind((args.iface, 0))
-    sent = sock.send(frame)
-    if sent != len(frame):
-        raise RuntimeError(
-            "short raw send on {}: {} of {} bytes".format(
-                args.iface, sent, len(frame)
+    for sequence in range(args.count):
+        sent = sock.send(frame)
+        if sent != len(frame):
+            raise RuntimeError(
+                "short raw send on {} (frame {} of {}): {} of {} bytes".format(
+                    args.iface, sequence + 1, args.count, sent, len(frame)
+                )
             )
+        if args.interval:
+            time.sleep(args.interval)
+    print(
+        "send-raw sent={} frames of {} bytes on {}".format(
+            args.count, len(frame), args.iface
         )
-    print("send-raw sent={} bytes on {}".format(sent, args.iface))
+    )
     return 0
 
 
@@ -227,6 +234,8 @@ def build_parser():
     raw_send = subparsers.add_parser("send-raw")
     raw_send.add_argument("--iface", required=True)
     raw_send.add_argument("--frame-file", required=True)
+    raw_send.add_argument("--count", type=int, default=1)
+    raw_send.add_argument("--interval", type=float, default=0.0)
     raw_send.set_defaults(func=send_raw)
 
     raw_recv = subparsers.add_parser("recv-raw")
