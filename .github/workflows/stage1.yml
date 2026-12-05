@@ -209,8 +209,12 @@ jobs:
       - name: Install build dependencies
         uses: ./.github/actions/setup-probe-env
 
-      - name: Build nsmbit
-        run: cargo build --locked --bin nsmbit
+      # Resource limits and the 512 MiB RSS guard apply to the shipped
+      # (release) binary, so this job measures the production artifact rather
+      # than the larger debug build. The CLI/filter/capture jobs still exercise
+      # the debug binary for faster feedback.
+      - name: Build release nsmbit
+        run: cargo build --release --locked --bin nsmbit
 
       - name: Build test-only RSS pressure library
         run: |
@@ -222,7 +226,7 @@ jobs:
           set -o pipefail
           umask 077
           sudo --preserve-env=PATH python3 tests/e2e/stage1_e2e.py \
-            --nsmbit "$PWD/target/debug/nsmbit" \
+            --nsmbit "$PWD/target/release/nsmbit" \
             --artifacts "$PWD/artifacts" \
             --rss-preload "$RUNNER_TEMP/rss_pressure.so" \
             --scenario duration \

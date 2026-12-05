@@ -214,6 +214,13 @@ def read_json(path):
         return json.load(handle)
 
 
+def process_rss_mib(pid):
+    for line in read_text("/proc/{}/status".format(pid)).splitlines():
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1]) / 1024.0
+    return None
+
+
 def read_events(path, tolerant=False):
     events = []
     with open(path, "r", encoding="utf-8") as handle:
@@ -718,7 +725,7 @@ def scenario_filters(context):
             ("ip-v6", "ip={}".format(IPV6_DST_TEXT), ipv6_ids),
             ("src-ip-v6", "src_ip={}".format(IPV6_SRC_TEXT), ipv6_ids),
             ("dst-ip-v6", "dst_ip={}".format(IPV6_DST_TEXT), ipv6_ids),
-            ("port-40123", "port=40123", {3, 7, 10, 12, 14, 18}),
+            ("port-40123", "port=40123", {3, 7, 10, 12, 14, 16, 18}),
             ("port-8080", "port=8080", {1, 6, 9, 13, 15, 16}),
             ("src-port-8080", "src_port=8080", {15}),
             ("dst-port-40123", "dst_port=40123", {3, 7, 10, 12, 18}),
@@ -1300,6 +1307,7 @@ def scenario_ring_sizes(context):
             fields = startup_fields(
                 capture, topology.host_if, 9000, ring_bytes
             )
+            rss_mib = process_rss_mib(capture.pid)
             send_raw_in_namespace(context, topology, frame_path)
             receiver_code = receiver.wait(60)
             check(receiver_code == 0,
@@ -1326,7 +1334,11 @@ def scenario_ring_sizes(context):
                   "ring {} meta reports {}".format(label, meta["ring_buffer_bytes"]))
             assert_file_mode(output, 0o600, "ring {} pcapng".format(label))
             assert_clean_interface(topology, "ring {}".format(label))
-            results.append({"ring": label, "bytes": ring_bytes})
+            results.append({
+                "ring": label,
+                "bytes": ring_bytes,
+                "startup_rss_mib": rss_mib,
+            })
             capture = None
             receiver = None
         return {"cases": results}
