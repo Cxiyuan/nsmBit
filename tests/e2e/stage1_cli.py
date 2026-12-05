@@ -50,8 +50,12 @@ def sudo_prefix():
     return ["sudo", "--preserve-env=PATH"]
 
 
+def meta_path(output):
+    return os.path.splitext(output)[0] + ".meta.json"
+
+
 def remaining_capture_files(output):
-    candidates = [output, output + ".meta.json", output + ".stats.jsonl"]
+    candidates = [output, meta_path(output), output + ".stats.jsonl"]
     parent = os.path.dirname(output) or "."
     base = os.path.basename(output)
     candidates.extend(glob.glob(os.path.join(parent, base + ".partial.*")))
@@ -185,14 +189,14 @@ def main():
                 "--stats-json",
                 "--ring-buffer",
                 "--reserve-size",
-                "SIZES",
-                "FILTER",
-                "EXIT CODES",
+                "--stats-interval",
+                "--no-promisc",
+                "64..=65535",
+                "default: 10GB",
+                "default: 64MB",
                 "64MB",
                 "256MB",
-                "512 MiB",
                 "20 GiB",
-                "sudo",
             ],
         )
         run_case(
@@ -320,7 +324,7 @@ def main():
             expect_no_files=True,
             output=output,
         )
-        derived_meta = os.path.splitext(output)[0] + ".meta.json"
+        derived_meta = meta_path(output)
         run_case(
             "stats-equals-meta",
             binary,

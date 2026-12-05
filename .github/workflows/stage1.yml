@@ -334,8 +334,9 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/nsmbit-pkg"
           tar -xzf "$NSMBIT_PACKAGE_TAR" -C "$RUNNER_TEMP/nsmbit-pkg"
-          pkg_dir="$(find "$RUNNER_TEMP/nsmbit-pkg" -maxdepth 1 -type d -name 'nsmbit-*' | head -n 1)"
-          test -n "$pkg_dir"
+          package_name="$(basename "$NSMBIT_PACKAGE_TAR" .tar.gz)"
+          pkg_dir="$RUNNER_TEMP/nsmbit-pkg/$package_name"
+          test -d "$pkg_dir"
           test -x "$pkg_dir/nsmbit"
           "$pkg_dir/nsmbit" --version
           "$pkg_dir/nsmbit" capture --help > /dev/null
