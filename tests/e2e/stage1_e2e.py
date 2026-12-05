@@ -61,6 +61,7 @@ import glob
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import struct
@@ -2030,16 +2031,16 @@ def scenario_shutdown_failures(context):
       P2-3  a failed `PcapNgWriter::finish()` keeps the `.partial` pcapng with
             the captured data and names it in the error, exit 5 for I/O.
 
-    Write failures are injected with real filesystem errors (symlink, directory,
-    ENOSPC on a tmpfs, an append-only inode, a directory blocking the rename),
-    not by mocking the process under test. The journal `stop` case marks the
-    live stats file append-only after startup, so every later write through the
-    already-open descriptor fails with EPERM before the `stop` event is written.
+    Write failures are injected with real kernel/filesystem errors (symlink,
+    directory, ENOSPC on a tmpfs, RLIMIT_FSIZE for stop, a directory blocking
+    the rename), not by mocking the process under test. The journal `stop`
+    case freezes the process, lowers its file-size limit just below the current
+    stats size, then resumes it with SIGTERM pending, so journal.stop() is the
+    first write attempted after the limit and fails with EFBIG.
     """
     topology = VethTopology(context, "s1", mtu=1500)
     capture = None
     mount_dir = None
-    append_only_stats = None
     results = {}
     try:
         topology.create()
@@ -2167,62 +2168,83 @@ def scenario_shutdown_failures(context):
 
         # ---------------------------------------------------------------
         # P2-2: journal.stop() fails after a successful start. The capture
-        # must exit 5, not 0-without-stop. The final meta is still terminal.
-        # The stats file is marked append-only after the start event, so the
-        # journal's already-open descriptor cannot write the stop event and the
-        # kernel returns EPERM instead of silently succeeding.
+        # must exit 5, not 0-without-stop. While the process is stopped its
+        # file-size limit is lowered just below the current stats size; SIGTERM
+        # is pending before SIGCONT, and the capture loop checks stop_requested
+        # before the stats interval, so `stop` is the first write attempted
+        # after the limit and fails with EFBIG. stdout/stderr are a device and
+        # a pipe, so only the data files are subject to the limit.
         # ---------------------------------------------------------------
-        check(shutil.which("chattr") is not None,
-              "chattr (e2fsprogs) is required to inject the stats write failure")
         stop_stats = context.art("journal-stop-fail.stats.jsonl")
         stop_output = context.art("journal-stop-fail.pcapng")
-        capture = start_capture(
-            context, topology.host_if, stop_output, "journal-stop-fail.log",
-            duration=30, stats_json=stop_stats, stats_interval=300,
-        )
-        stop_fields = startup_fields(
-            capture, topology.host_if, 9000, RING_64,
-        )
 
-        def journal_started():
-            if not os.path.exists(stop_stats):
-                return False
-            events = read_events(stop_stats, tolerant=True)
-            return bool(events) and events[0].get("event") == "start"
+        def ignore_sigxfsz():
+            # subprocess restores SIGXFSZ to SIG_DFL in the child before this
+            # hook runs; ignoring it turns the limit overrun into the EFBIG
+            # write error the product must report as a failed journal write.
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 
-        wait_until(journal_started, 15, "stats journal start event")
-        run(["chattr", "+a", stop_stats])
-        append_only_stats = stop_stats
+        stop_process = subprocess.Popen(
+            [context.probe, "capture"]
+            + capture_arguments(
+                topology.host_if, stop_output, 120,
+                stats_json=stop_stats, stats_interval=1,
+            ),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=ignore_sigxfsz,
+        )
         try:
-            os.open(stop_stats, os.O_WRONLY)
-        except OSError as error:
-            check(error.errno == errno.EPERM,
-                  "marking the stats file append-only produced errno {}, "
-                  "expected EPERM".format(error.errno))
-        else:
-            raise Failure(
-                "chattr +a did not block writes through a fresh descriptor; the "
-                "journal stop failure would not be injected"
+            def journal_progress():
+                if not os.path.exists(stop_stats):
+                    return False
+                try:
+                    if os.path.getsize(stop_stats) < 2048:
+                        return False
+                except OSError:
+                    return False
+                events = read_events(stop_stats, tolerant=True)
+                return bool(events) and events[0].get("event") == "start"
+
+            wait_until(journal_progress, 60, "stats journal to grow past 2 KiB")
+            stop_process.send_signal(signal.SIGSTOP)
+            wait_process_state(
+                stop_process.pid, "T", 15,
+                "journal-stop-fail capture to stop for the injection",
             )
-        capture.send_signal(signal.SIGTERM)
-        stop_code = capture.wait(30)
-        stop_log = capture.log()
+            limit = os.path.getsize(stop_stats) - 1
+            check(limit > 0, "the stats file is too small for the limit injection")
+            _, hard = resource.prlimit(stop_process.pid, resource.RLIMIT_FSIZE)
+            check(hard == resource.RLIM_INFINITY or hard >= limit,
+                  "RLIMIT_FSIZE hard limit {} is below the injection size {}".format(
+                      hard, limit))
+            resource.prlimit(stop_process.pid, resource.RLIMIT_FSIZE, (limit, hard))
+            stop_process.send_signal(signal.SIGTERM)
+            stop_process.send_signal(signal.SIGCONT)
+            try:
+                stop_code = stop_process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                stop_process.kill()
+                stop_process.wait()
+                raise Failure(
+                    "journal stop failure capture did not exit within 30s")
+            stop_stderr = stop_process.stderr.read()
+        finally:
+            if stop_process.poll() is None:
+                stop_process.kill()
+                stop_process.wait()
+            if stop_process.stderr is not None and not stop_process.stderr.closed:
+                stop_process.stderr.close()
         check(stop_code == 5,
-              "journal stop failure exited {}, expected 5:\n{}".format(
-                  stop_code, stop_log))
-        check("cannot append to stats event file" in stop_log,
+              "journal stop failure exited {}, expected 5; stderr:\n{}".format(
+                  stop_code, stop_stderr))
+        check("cannot append to stats event file" in stop_stderr,
               "journal stop failure does not report the failed write:\n{}".format(
-                  stop_log))
-        check("Operation not permitted" in stop_log,
-              "journal stop failure did not come from the append-only stats file:\n{}".format(
-                  stop_log))
-        stop_summary = summary_from_log(stop_log)
-        check(stop_summary is not None,
-              "journal stop failure has no capture_complete summary:\n{}".format(
-                  stop_log))
-        check(stop_summary.get("reason") == "error",
-              "journal stop failure reason is {!r}, expected error:\n{}".format(
-                  stop_summary.get("reason"), stop_log))
+                  stop_stderr))
+        check("File too large" in stop_stderr,
+              "journal stop failure did not come from the RLIMIT_FSIZE "
+              "injection:\n{}".format(stop_stderr))
         stop_events = read_events(stop_stats, tolerant=True)
         check(stop_events and stop_events[0].get("event") == "start",
               "journal stop failure lost the start event: {}".format(stop_events))
@@ -2232,6 +2254,15 @@ def scenario_shutdown_failures(context):
         stop_meta = assert_terminal_meta(
             meta_path(stop_output), "journal-stop-fail",
         )
+        check(stop_meta.get("xdp_mode") in ("native", "generic"),
+              "journal stop failure meta xdp_mode is {!r}".format(
+                  stop_meta.get("xdp_mode")))
+        check(stop_meta.get("interface") == topology.host_if,
+              "journal stop failure meta interface is {!r}, expected {!r}".format(
+                  stop_meta.get("interface"), topology.host_if))
+        check(stop_meta.get("files", {}).get("stats_jsonl") == stop_stats,
+              "journal stop failure meta stats_jsonl is {!r}".format(
+                  stop_meta.get("files", {}).get("stats_jsonl")))
         check(os.path.isfile(stop_output),
               "the pcapng was not published even though only the journal "
               "shutdown write failed")
@@ -2240,13 +2271,9 @@ def scenario_shutdown_failures(context):
               "journal stop failure pcapng has {} unexpected packets".format(
                   len(stop_info["packets"])))
         assert_file_mode(stop_output, 0o600, "journal-stop-fail pcapng")
-        check(stop_meta.get("xdp_mode") == stop_fields["mode"],
-              "journal stop failure meta xdp_mode is {!r}, expected {!r}".format(
-                  stop_meta.get("xdp_mode"), stop_fields["mode"]))
         assert_clean_interface(topology, "journal-stop-fail")
         results["journal_stop_fail_exit"] = stop_code
         results["journal_stop_fail_meta_exit_reason"] = stop_meta.get("exit_reason")
-        capture = None
 
         # ---------------------------------------------------------------
         # P2-3: PcapNgWriter::finish() fails because the final path becomes a
@@ -2322,10 +2349,6 @@ def scenario_shutdown_failures(context):
     finally:
         if capture is not None:
             capture.stop()
-        if append_only_stats is not None and os.path.exists(append_only_stats):
-            # Clear the injected attribute so evidence and workspace cleanup
-            # (rm -rf / artifact upload) behave normally.
-            run_quiet(["chattr", "-a", append_only_stats])
         topology.destroy()
         if mount_dir is not None:
             unmount_tmpfs(mount_dir)

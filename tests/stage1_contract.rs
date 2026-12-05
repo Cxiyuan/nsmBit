@@ -876,7 +876,11 @@ fn stats_journal_creation_failure_is_a_five_io_error_and_leaves_the_target_alone
     let error = StatsJournal::create(&link, "01234567-89ab-4cde-8f01-23456789abcd")
         .err()
         .expect("a symlink must not be followed");
-    assert_eq!(error.exit_code(), 5, "a stats path failure is an I/O error (exit 5)");
+    assert_eq!(
+        error.exit_code(),
+        5,
+        "a stats path failure is an I/O error (exit 5)"
+    );
     assert!(
         error.to_string().contains("cannot create stats event file"),
         "the error must name the stats file: {error}"
@@ -904,7 +908,10 @@ fn stats_journal_creation_failure_is_a_five_io_error_and_leaves_the_target_alone
         error.to_string().contains("cannot create stats event file"),
         "the error must name the stats file: {error}"
     );
-    assert!(directory.is_dir(), "the stats directory must be left in place");
+    assert!(
+        directory.is_dir(),
+        "the stats directory must be left in place"
+    );
 
     std::fs::remove_file(&link).expect("symlink is removed");
     std::fs::remove_file(&target).expect("target is removed");
@@ -928,9 +935,12 @@ fn pcapng_finalisation_failure_keeps_the_partial_file_and_its_captured_data() {
     std::fs::create_dir(&final_path).expect("the final path is blocked by a directory");
     let error = writer
         .finish()
-        .err()
-        .expect("finalisation must fail when the rename target is a directory");
-    assert_eq!(error.exit_code(), 5, "an I/O finalisation failure must keep exit code 5");
+        .expect_err("finalisation must fail when the rename target is a directory");
+    assert_eq!(
+        error.exit_code(),
+        5,
+        "an I/O finalisation failure must keep exit code 5"
+    );
     let message = error.to_string();
     assert!(
         message.contains("capture file finalisation failed"),
@@ -970,7 +980,10 @@ fn pcapng_finalisation_failure_keeps_the_partial_file_and_its_captured_data() {
         0o600,
         "the kept partial file stays owner-only"
     );
-    assert!(final_path.is_dir(), "nothing may be published at the final path");
+    assert!(
+        final_path.is_dir(),
+        "nothing may be published at the final path"
+    );
 
     std::fs::remove_dir(&final_path).expect("the blocking directory is removed");
     std::fs::remove_file(partial).expect("the partial file is removed");

@@ -125,11 +125,10 @@ jobs:
       # stage1-limits on a controlled 16 MiB tmpfs.
       #
       # shutdown-failures injects real write failures (symlink/directory stats
-      # path, ENOSPC tmpfs for start, append-only stats file for stop, rename
-      # blocked by a directory) to prove a failed journal create/start/stop or
-      # pcapng finalisation is never reported as success: exit 5, terminal
-      # meta, kept .partial. It runs in this job so the required check names do
-      # not change.
+      # path, ENOSPC tmpfs for start, RLIMIT_FSIZE for stop, rename blocked by a
+      # directory) to prove a failed journal create/start/stop or pcapng
+      # finalisation is never reported as success: exit 5, terminal meta, kept
+      # .partial. It runs in this job so the required check names do not change.
       - name: Run capture, pcapng, meta/stats, signal and shutdown-failure scenarios
         run: |
           set -o pipefail
