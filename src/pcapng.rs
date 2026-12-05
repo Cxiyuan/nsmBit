@@ -1,0 +1,224 @@
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use crate::error::{internal, io as io_error, ProbeError};
+
+const BLOCK_SHB: u32 = 0x0A0D_0D0A;
+const BLOCK_IDB: u32 = 1;
+const BLOCK_EPB: u32 = 6;
+
+const LINKTYPE_ETHERNET: u16 = 1;
+
+const OPT_ENDOFOPT: u16 = 0;
+const SHB_HARDWARE: u16 = 2;
+const SHB_OS: u16 = 3;
+const SHB_USERAPPL: u16 = 4;
+const IF_NAME: u16 = 2;
+const IF_TSRESOL: u16 = 9;
+const IF_OS: u16 = 12;
+const EPB_FLAGS: u16 = 2;
+
+/// Minimal streaming pcapng writer.
+///
+/// Only the blocks needed by Wireshark/tcpdump readers are emitted: a Section
+/// Header Block, one Interface Description Block (Ethernet, microsecond
+/// timestamps) and one Enhanced Packet Block per captured frame. The raw L2
+/// frame is stored verbatim, so VLAN tags survive unchanged.
+///
+/// Packets are written to a temporary sibling file and renamed into place on
+/// `finish()`. A failed capture therefore does not leave a half-written
+/// `.pcapng` under the user's requested name. Both the temporary and the final
+/// file are owner-only (0600); `rename(2)` keeps the inode and its mode, so the
+/// final file is never more permissive than the temporary one.
+pub struct PcapNgWriter {
+    out: Option<BufWriter<File>>,
+    temp_path: PathBuf,
+    final_path: PathBuf,
+    snaplen: u32,
+    finished: bool,
+}
+
+impl PcapNgWriter {
+    pub fn create(
+        path: &Path,
+        iface: &str,
+        snaplen: u32,
+        app_version: &str,
+    ) -> Result<Self, ProbeError> {
+        let (file, temp_path) =
+            crate::private_file::create_private_temp(path).map_err(|error| {
+                let message = format!("cannot create output file {}: {error}", path.display());
+                io_error(message)
+            })?;
+        let mut out = BufWriter::new(file);
+
+        let app = format!("nsmbit-probe {app_version}");
+        if let Err(error) = write_section_header(&mut out, &app)
+            .and_then(|()| write_interface_description(&mut out, iface, snaplen))
+            .and_then(|()| out.flush())
+        {
+            drop(out);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(io_error(format!(
+                "cannot initialise pcapng file {}: {error}",
+                path.display()
+            )));
+        }
+
+        Ok(Self {
+            out: Some(out),
+            temp_path,
+            final_path: path.to_path_buf(),
+            snaplen,
+            finished: false,
+        })
+    }
+
+    pub fn write_packet(
+        &mut self,
+        timestamp_unix_ns: i64,
+        original_len: u32,
+        data: &[u8],
+    ) -> Result<(), ProbeError> {
+        let captured_len = data.len().min(self.snaplen as usize);
+        let data = &data[..captured_len];
+        let original_len = original_len.max(captured_len as u32);
+        let timestamp_us = (timestamp_unix_ns.max(0) as u64) / 1_000;
+
+        let mut body = Vec::with_capacity(20 + data.len() + 16);
+        body.extend_from_slice(&0u32.to_le_bytes()); // interface id
+        body.extend_from_slice(&((timestamp_us >> 32) as u32).to_le_bytes());
+        body.extend_from_slice(&((timestamp_us & 0xffff_ffff) as u32).to_le_bytes());
+        body.extend_from_slice(&(captured_len as u32).to_le_bytes());
+        body.extend_from_slice(&original_len.to_le_bytes());
+        body.extend_from_slice(data);
+        while !body.len().is_multiple_of(4) {
+            body.push(0);
+        }
+
+        let flags = 0u32; // no direction information is claimed
+        push_option(&mut body, EPB_FLAGS, &flags.to_le_bytes());
+        push_option(&mut body, OPT_ENDOFOPT, &[]);
+
+        let out = self
+            .out
+            .as_mut()
+            .ok_or_else(|| internal("pcapng writer is already closed"))?;
+        write_block(out, BLOCK_EPB, &body).map_err(|error| {
+            io_error(format!(
+                "failed to write packet to {}: {error}",
+                self.final_path.display()
+            ))
+        })
+    }
+
+    pub fn finish(mut self) -> Result<(), ProbeError> {
+        let mut out = self
+            .out
+            .take()
+            .ok_or_else(|| internal("pcapng writer is already closed"))?;
+        out.flush()
+            .map_err(|error| io_error(format!("failed to flush pcapng: {error}")))?;
+        out.get_ref()
+            .sync_all()
+            .map_err(|error| io_error(format!("failed to sync pcapng: {error}")))?;
+        drop(out);
+
+        // The temporary file was created 0600 and rename(2) preserves the
+        // inode, so the final pcapng is 0600 as well. No wider mode is ever
+        // applied before or after the rename.
+        std::fs::rename(&self.temp_path, &self.final_path).map_err(|error| {
+            io_error(format!(
+                "failed to move pcapng into place at {}: {error}",
+                self.final_path.display()
+            ))
+        })?;
+        self.finished = true;
+        Ok(())
+    }
+
+    pub fn abort(mut self) {
+        self.out.take();
+        if let Err(error) = std::fs::remove_file(&self.temp_path) {
+            if error.kind() != io::ErrorKind::NotFound {
+                eprintln!(
+                    "warning: failed to remove partial pcapng {}: {error}",
+                    self.temp_path.display()
+                );
+            }
+        }
+        self.finished = true;
+    }
+}
+
+impl Drop for PcapNgWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.out.take();
+            if let Err(error) = std::fs::remove_file(&self.temp_path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    eprintln!(
+                        "warning: failed to remove partial pcapng {}: {error}",
+                        self.temp_path.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn write_section_header(out: &mut impl Write, app: &str) -> io::Result<()> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&0x1A2B_3C4Du32.to_le_bytes()); // byte-order magic
+    body.extend_from_slice(&1u16.to_le_bytes()); // major
+    body.extend_from_slice(&0u16.to_le_bytes()); // minor
+    body.extend_from_slice(&u64::MAX.to_le_bytes()); // section length: unspecified
+    push_option(&mut body, SHB_HARDWARE, b"x86_64/Linux");
+    push_option(&mut body, SHB_OS, b"Linux");
+    push_option(&mut body, SHB_USERAPPL, app.as_bytes());
+    push_option(&mut body, OPT_ENDOFOPT, &[]);
+    write_block(out, BLOCK_SHB, &body)
+}
+
+fn write_interface_description(out: &mut impl Write, iface: &str, snaplen: u32) -> io::Result<()> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&LINKTYPE_ETHERNET.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    body.extend_from_slice(&snaplen.to_le_bytes());
+    push_option(&mut body, IF_NAME, iface.as_bytes());
+    // 10^-6 seconds, matching the microsecond EPB timestamps.
+    push_option(&mut body, IF_TSRESOL, &[6u8]);
+    push_option(&mut body, IF_OS, b"Linux");
+    push_option(&mut body, OPT_ENDOFOPT, &[]);
+    write_block(out, BLOCK_IDB, &body)
+}
+
+fn push_option(body: &mut Vec<u8>, code: u16, value: &[u8]) {
+    body.extend_from_slice(&code.to_le_bytes());
+    body.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    body.extend_from_slice(value);
+    while !body.len().is_multiple_of(4) {
+        body.push(0);
+    }
+}
+
+fn write_block(out: &mut impl Write, block_type: u32, body: &[u8]) -> io::Result<()> {
+    if !body.len().is_multiple_of(4) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pcapng block body must be a multiple of 4 bytes",
+        ));
+    }
+    let total_length = body
+        .len()
+        .checked_add(12)
+        .and_then(|length| u32::try_from(length).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pcapng block is too large"))?;
+
+    out.write_all(&block_type.to_le_bytes())?;
+    out.write_all(&total_length.to_le_bytes())?;
+    out.write_all(body)?;
+    out.write_all(&total_length.to_le_bytes())?;
+    Ok(())
+}

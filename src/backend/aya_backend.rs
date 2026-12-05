@@ -1,0 +1,312 @@
+use std::io;
+use std::os::fd::AsRawFd;
+use std::time::Duration;
+
+use aya::maps::{Array, MapData, MapError, PerCpuArray, RingBuf};
+use aya::programs::xdp::{XdpError, XdpLinkId, XdpMode};
+use aya::programs::{ProgramError, Xdp};
+use aya::{Ebpf, EbpfError};
+
+use crate::error::{interface, internal, permission, ProbeError};
+use crate::model::{Mode, RING_BUFFER_BYTES};
+
+/// aya-backed capture session.
+///
+/// The eBPF object is loaded once, configured with the requested snaplen, and
+/// attached with `XDP_FLAGS_DRV_MODE` first. Only if that fails is
+/// `XDP_FLAGS_SKB_MODE` attempted, so the reported mode is the mode the kernel
+/// actually accepted.
+pub struct AyaBackend {
+    link_id: Option<XdpLinkId>,
+    ring: RingBuf<MapData>,
+    drops_map: PerCpuArray<MapData, u64>,
+    ebpf: Ebpf,
+    mode: Mode,
+}
+
+impl AyaBackend {
+    pub fn open(iface: &str, snaplen: u32) -> Result<Self, ProbeError> {
+        let mut ebpf = Ebpf::load(::aya::include_bytes_aligned!(concat!(
+            env!("OUT_DIR"),
+            "/xdp_capture.o"
+        )))
+        .map_err(map_ebpf_error)?;
+
+        {
+            let map = ebpf
+                .map_mut("config")
+                .ok_or_else(|| internal("eBPF object is missing the `config` map"))?;
+            let mut config: Array<&mut MapData, u32> = Array::try_from(map).map_err(|error| {
+                internal(format!("`config` map has an unexpected type: {error}"))
+            })?;
+            config.set(0, snaplen, 0).map_err(|error| {
+                internal(format!("failed to write snaplen to `config`: {error}"))
+            })?;
+        }
+
+        let (mode, link_id) = {
+            let program = ebpf
+                .program_mut("xdp_capture")
+                .ok_or_else(|| internal("eBPF object is missing the `xdp_capture` program"))?;
+            let xdp: &mut Xdp = program
+                .try_into()
+                .map_err(|_| internal("`xdp_capture` is not an XDP program"))?;
+            xdp.load().map_err(map_program_load_error)?;
+            attach(xdp, iface)?
+        };
+
+        let ring_map = ebpf
+            .take_map("events")
+            .ok_or_else(|| internal("eBPF object is missing the `events` map"))?;
+        let ring: RingBuf<MapData> = RingBuf::try_from(ring_map)
+            .map_err(|error| internal(format!("`events` is not a ring buffer: {error}")))?;
+
+        let drops_map = ebpf
+            .take_map("drops")
+            .ok_or_else(|| internal("eBPF object is missing the `drops` map"))?;
+        let drops_map: PerCpuArray<MapData, u64> = PerCpuArray::try_from(drops_map)
+            .map_err(|error| internal(format!("`drops` is not a per-CPU array: {error}")))?;
+
+        Ok(Self {
+            link_id: Some(link_id),
+            ring,
+            drops_map,
+            ebpf,
+            mode,
+        })
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn ring_buffer_bytes(&self) -> u32 {
+        RING_BUFFER_BYTES
+    }
+
+    /// Drains available records, then waits up to `timeout` for more.
+    ///
+    /// The callback returns `false` to stop early (for example when `--count`
+    /// has been reached). Exactly one outstanding `RingBufItem` is held at a
+    /// time, as required by aya.
+    pub fn poll(
+        &mut self,
+        timeout: Duration,
+        callback: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), ProbeError> {
+        let mut had_data = false;
+        while let Some(item) = self.ring.next() {
+            had_data = true;
+            if !callback(&item) {
+                return Ok(());
+            }
+        }
+
+        if had_data {
+            // There may be more data immediately; do not block yet.
+            return Ok(());
+        }
+
+        let mut poll_fd = libc::pollfd {
+            fd: self.ring.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+
+        loop {
+            let rc = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+            if rc < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(internal(format!(
+                    "poll() on the ring buffer failed: {error}"
+                )));
+            }
+            if rc == 0 {
+                return Ok(());
+            }
+            break;
+        }
+
+        while let Some(item) = self.ring.next() {
+            if !callback(&item) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sums the per-CPU counters incremented when `bpf_ringbuf_reserve` fails.
+    pub fn drops(&self) -> Result<u64, ProbeError> {
+        let values = self
+            .drops_map
+            .get(&0, 0)
+            .map_err(|error| internal(format!("failed to read per-CPU drop counters: {error}")))?;
+        Ok(values.iter().copied().sum())
+    }
+
+    /// Detaches the XDP program. Dropping the backend afterwards closes the
+    /// remaining file descriptors.
+    pub fn finish(mut self) -> Result<(), ProbeError> {
+        if let Some(link_id) = self.link_id.take() {
+            let program = self
+                .ebpf
+                .program_mut("xdp_capture")
+                .ok_or_else(|| internal("`xdp_capture` disappeared before detach"))?;
+            let xdp: &mut Xdp = program
+                .try_into()
+                .map_err(|_| internal("`xdp_capture` is not an XDP program"))?;
+            xdp.detach(link_id)
+                .map_err(|error| internal(format!("failed to detach XDP program: {error}")))?;
+        }
+        Ok(())
+    }
+}
+
+fn attach(xdp: &mut Xdp, iface: &str) -> Result<(Mode, XdpLinkId), ProbeError> {
+    match xdp.attach(iface, XdpMode::Driver) {
+        Ok(link_id) => Ok((Mode::Native, link_id)),
+        Err(driver_error) => {
+            if is_permission_error(&driver_error) {
+                return Err(permission(format!(
+                    "attaching XDP in native mode was denied: {driver_error}"
+                )));
+            }
+
+            match xdp.attach(iface, XdpMode::Skb) {
+                Ok(link_id) => Ok((Mode::Generic, link_id)),
+                Err(generic_error) => {
+                    if is_permission_error(&generic_error) {
+                        return Err(permission(format!(
+                            "attaching XDP in generic mode was denied: {generic_error}"
+                        )));
+                    }
+                    if is_busy_error(&driver_error) || is_busy_error(&generic_error) {
+                        return Err(interface(format!(
+                            "an XDP program appears to be already attached to {iface}; \
+                             native attempt: {driver_error}; generic attempt: {generic_error}"
+                        )));
+                    }
+                    Err(interface(format!(
+                        "XDP attach failed on {iface}; native attempt: {driver_error}; \
+                         generic attempt: {generic_error}"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+fn map_ebpf_error(error: EbpfError) -> ProbeError {
+    match error {
+        // Everything below happens in userspace while parsing the embedded
+        // object (ELF, BTF, sections, relocations). A failure here means the
+        // artifact or this crate is broken, not that the platform lacks XDP
+        // support, so it must never be reported as `unsupported`.
+        EbpfError::ParseError(error) => {
+            internal(format!("failed to parse the embedded eBPF object: {error}"))
+        }
+        EbpfError::BtfError(error) => internal(format!(
+            "failed to parse BTF in the embedded eBPF object: {error}"
+        )),
+        EbpfError::RelocationError(error) => internal(format!(
+            "failed to relocate the embedded eBPF object: {error}"
+        )),
+        EbpfError::BtfRelocationError(error) => internal(format!(
+            "failed to relocate BTF in the embedded eBPF object: {error}"
+        )),
+        EbpfError::NoBTF => internal("the embedded eBPF object contains no BTF"),
+        EbpfError::UnexpectedPinningType { name } => internal(format!(
+            "the embedded eBPF object uses an unexpected pinning type {name}"
+        )),
+        // Maps are created through BPF syscalls while the object is loaded, so
+        // the kernel's answer is a platform signal rather than a parse error.
+        EbpfError::MapError(error) => map_map_error(&error),
+        EbpfError::ProgramError(error) => map_program_load_error(error),
+        EbpfError::FileError { path, error } => crate::error::io(format!(
+            "failed to read the eBPF object `{}`: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn map_map_error(error: &MapError) -> ProbeError {
+    match error {
+        MapError::CreateError { name, io_error } => {
+            if is_permission_errno(io_error.raw_os_error()) {
+                permission(format!("creating the `{name}` map was denied: {io_error}"))
+            } else {
+                interface(format!(
+                    "the kernel rejected the `{name}` map of the embedded eBPF object: {io_error}"
+                ))
+            }
+        }
+        // Any other map error is structural: the object's map definition or
+        // metadata is invalid. That is an artifact defect, not a platform
+        // limitation.
+        _ => internal(format!(
+            "the embedded eBPF object has an invalid map definition: {error}"
+        )),
+    }
+}
+
+fn map_program_load_error(error: ProgramError) -> ProbeError {
+    match &error {
+        ProgramError::LoadError {
+            io_error,
+            verifier_log,
+        } => {
+            if is_permission_errno(io_error.raw_os_error()) {
+                permission(format!(
+                    "loading `xdp_capture` was denied: {io_error}; verifier log: {verifier_log}"
+                ))
+            } else {
+                interface(format!(
+                    "the kernel rejected `xdp_capture`: {io_error}; verifier log:\n{verifier_log}"
+                ))
+            }
+        }
+        ProgramError::SyscallError(syscall) => {
+            if is_permission_errno(syscall.io_error.raw_os_error()) {
+                permission(format!("loading `xdp_capture` was denied: {error}"))
+            } else if error.to_string().contains("unknown func")
+                || error.to_string().contains("invalid func")
+            {
+                interface(format!(
+                    "the kernel does not support a helper used by this probe (bpf_xdp_load_bytes \
+                     requires Linux 5.18 or newer): {error}"
+                ))
+            } else {
+                interface(format!("failed to load `xdp_capture`: {error}"))
+            }
+        }
+        ProgramError::MapError(error) => map_map_error(error),
+        ProgramError::Btf(error) => {
+            internal(format!("failed to load BTF for `xdp_capture`: {error}"))
+        }
+        _ => interface(format!("failed to load `xdp_capture`: {error}")),
+    }
+}
+
+fn is_permission_errno(errno: Option<i32>) -> bool {
+    matches!(errno, Some(libc::EPERM | libc::EACCES))
+}
+
+fn is_permission_error(error: &ProgramError) -> bool {
+    matches!(aya_errno(error), Some(libc::EPERM | libc::EACCES))
+}
+
+fn is_busy_error(error: &ProgramError) -> bool {
+    matches!(aya_errno(error), Some(libc::EBUSY))
+}
+
+fn aya_errno(error: &ProgramError) -> Option<i32> {
+    match error {
+        ProgramError::SyscallError(syscall) => syscall.io_error.raw_os_error(),
+        ProgramError::XdpError(XdpError::NetlinkError(netlink)) => netlink.raw_os_error(),
+        _ => None,
+    }
+}
