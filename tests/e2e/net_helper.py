@@ -15,6 +15,7 @@ import sys
 import time
 
 MARKER = b"NSMB"
+MARKED_MARKER = b"NSMBT"
 ETH_P_ALL = 0x0003
 ETH_P_8021Q = 0x8100
 
@@ -216,6 +217,102 @@ def receive_raw(args):
     return 1
 
 
+def send_frames(args):
+    """Send every ``*.bin`` frame in a directory exactly once, in name order."""
+    names = sorted(
+        name for name in os.listdir(args.frame_dir) if name.endswith(".bin")
+    )
+    if not names:
+        raise RuntimeError(
+            "no .bin frame files in {}".format(args.frame_dir)
+        )
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+    sock.bind((args.iface, 0))
+    total = 0
+    for name in names:
+        with open(os.path.join(args.frame_dir, name), "rb") as handle:
+            frame = handle.read()
+        sent = sock.send(frame)
+        if sent != len(frame):
+            raise RuntimeError(
+                "short raw send on {} ({}): {} of {} bytes".format(
+                    args.iface, name, sent, len(frame)
+                )
+            )
+        total += 1
+        if args.interval:
+            time.sleep(args.interval)
+    print(
+        "send-frames sent={} frames from {} on {}".format(
+            total, args.frame_dir, args.iface
+        )
+    )
+    return 0
+
+
+def recv_marked(args):
+    """Count frames carrying ``MARKED_MARKER + 4-byte id`` and report missing ids.
+
+    The receiver is an independent observation of XDP_PASS: it reads the
+    interface after XDP and does not import any probe code. Only frames whose
+    marker id is in the expected set are counted; background traffic is
+    ignored.
+    """
+    expected = sorted(
+        {int(value) for value in args.ids.split(",") if value.strip()}
+    )
+    if not expected:
+        raise RuntimeError("--ids must contain at least one integer id")
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+    force_socket_buffer(sock, "SO_RCVBUFFORCE", 33, 8 * 1024 * 1024)
+    sock.bind((args.iface, 0))
+    sock.settimeout(1.0)
+    write_json(args.ready_file, {"pid": os.getpid(), "iface": args.iface})
+
+    wanted = set(expected)
+    seen = set()
+    deadline = time.monotonic() + args.timeout
+    while len(seen) < len(wanted) and time.monotonic() < deadline:
+        try:
+            frame, address = sock.recvfrom(65535)
+        except socket.timeout:
+            continue
+        if address[2] == socket.PACKET_OUTGOING:
+            continue
+        marker_at = frame.find(MARKED_MARKER)
+        if marker_at < 0 or marker_at + len(MARKED_MARKER) + 4 > len(frame):
+            continue
+        identifier = struct.unpack(
+            ">I",
+            frame[
+                marker_at + len(MARKED_MARKER) : marker_at + len(MARKED_MARKER) + 4
+            ],
+        )[0]
+        if identifier in wanted:
+            seen.add(identifier)
+
+    missing = sorted(wanted - seen)
+    result = {
+        "expected_ids": expected,
+        "received_ids": sorted(seen),
+        "missing_ids": missing,
+    }
+    write_json(args.out, result)
+
+    if not missing:
+        print(
+            "recv-marked received={} ids={}".format(len(seen), sorted(seen))
+        )
+        return 0
+
+    print(
+        "recv-marked FAILED received={} missing={}".format(
+            len(seen), missing
+        )
+    )
+    return 1
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="nsmBit e2e traffic helper")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -252,6 +349,20 @@ def build_parser():
     raw_recv.add_argument("--out", required=True)
     raw_recv.add_argument("--ready-file", required=True)
     raw_recv.set_defaults(func=receive_raw)
+
+    raw_frames = subparsers.add_parser("send-frames")
+    raw_frames.add_argument("--iface", required=True)
+    raw_frames.add_argument("--frame-dir", required=True)
+    raw_frames.add_argument("--interval", type=float, default=0.0)
+    raw_frames.set_defaults(func=send_frames)
+
+    marked_recv = subparsers.add_parser("recv-marked")
+    marked_recv.add_argument("--iface", required=True)
+    marked_recv.add_argument("--ids", required=True)
+    marked_recv.add_argument("--timeout", type=float, required=True)
+    marked_recv.add_argument("--out", required=True)
+    marked_recv.add_argument("--ready-file", required=True)
+    marked_recv.set_defaults(func=recv_marked)
 
     return parser
 
