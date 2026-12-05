@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use clap::Parser;
+use nsmbit_probe::model::Mode;
 use nsmbit_probe::model::{kernel_supports_xdp_load_bytes, parse_kernel_major_minor};
 use nsmbit_probe::stage1::cli::{CaptureArgs, Cli, Command};
 use nsmbit_probe::stage1::filter::PacketFilter;
@@ -28,7 +29,6 @@ use nsmbit_probe::stage1::limits::{
 };
 use nsmbit_probe::stage1::meta::{CaptureStats, SessionInfo};
 use nsmbit_probe::stage1::SCHEMA_VERSION;
-use nsmbit_probe::model::Mode;
 use serde_json::Value;
 
 const UUID_V4_PREFIX: &str = "00000000-0000-4000-8000-000000000000";
@@ -95,13 +95,10 @@ fn is_iso8601_utc(value: &str) -> bool {
         && value.as_bytes()[13] == b':'
         && value.as_bytes()[16] == b':'
         && value.as_bytes()[19] == b'Z'
-        && value
-            .bytes()
-            .enumerate()
-            .all(|(index, byte)| match index {
-                4 | 7 | 10 | 13 | 16 | 19 => true,
-                _ => byte.is_ascii_digit(),
-            })
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 | 10 | 13 | 16 | 19 => true,
+            _ => byte.is_ascii_digit(),
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -144,8 +141,14 @@ fn cli_defaults_match_the_documented_capture_contract() {
         "ring buffer default is 64 MiB"
     );
     assert!(args.filter.is_none(), "no filter means capture every frame");
-    assert!(args.reserve_size.is_none(), "disk reserve is computed by default");
-    assert_eq!(args.stats_interval, 5, "stats interval default is 5 seconds");
+    assert!(
+        args.reserve_size.is_none(),
+        "disk reserve is computed by default"
+    );
+    assert_eq!(
+        args.stats_interval, 5,
+        "stats interval default is 5 seconds"
+    );
     assert!(!args.no_promisc, "promiscuous mode is enabled by default");
 }
 
@@ -255,7 +258,10 @@ const IPV6_SRC: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 const IPV6_DST: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
 
 fn internet_checksum(bytes: &[u8]) -> u16 {
-    assert!(bytes.len() % 2 == 0, "checksum input must have even length");
+    assert!(
+        bytes.len().is_multiple_of(2),
+        "checksum input must have even length"
+    );
     let mut sum = 0u32;
     for chunk in bytes.chunks_exact(2) {
         sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
@@ -395,7 +401,10 @@ fn non_ip_frame() -> Vec<u8> {
 fn filter_parses_supported_single_and_and_conditions() {
     let filter = PacketFilter::parse("proto=tcp,ip=10.0.0.2,src_port=8080").expect("valid filter");
     assert_eq!(filter.proto.map(|proto| proto.as_str()), Some("tcp"));
-    assert_eq!(filter.ip.map(|ip| ip.to_string()).as_deref(), Some("10.0.0.2"));
+    assert_eq!(
+        filter.ip.map(|ip| ip.to_string()).as_deref(),
+        Some("10.0.0.2")
+    );
     assert_eq!(filter.src_port, Some(8080));
     assert!(filter.port.is_none());
 
@@ -619,7 +628,11 @@ fn kernel_version_gate_rejects_older_than_5_18() {
     assert_eq!(parse_kernel_major_minor("5.18"), Some((5, 18)));
     assert_eq!(parse_kernel_major_minor("5.15.0-91-generic"), Some((5, 15)));
 
-    for release in ["5.14.0-362.8.1.el9_3.x86_64", "5.15.0-91-generic", "5.17.99"] {
+    for release in [
+        "5.14.0-362.8.1.el9_3.x86_64",
+        "5.15.0-91-generic",
+        "5.17.99",
+    ] {
         assert!(
             !kernel_supports_xdp_load_bytes(release),
             "{release} must be rejected"
@@ -726,12 +739,16 @@ fn meta_moves_from_running_to_finished_with_the_schema_v1_fields() {
     assert_eq!(finished["stats"]["drops"], 3);
     assert_eq!(finished["stats"]["duration_seconds"], 2);
     assert!(is_iso8601_utc(
-        finished["start_time_utc"].as_str().expect("start is a string")
+        finished["start_time_utc"]
+            .as_str()
+            .expect("start is a string")
     ));
     assert!(is_iso8601_utc(
         finished["end_time_utc"].as_str().expect("end is a string")
     ));
-    let session_id = finished["session_id"].as_str().expect("session id is a string");
+    let session_id = finished["session_id"]
+        .as_str()
+        .expect("session id is a string");
     assert_eq!(session_id, "01234567-89ab-4cde-8f01-23456789abcd");
     assert!(is_uuid_v4(session_id));
     assert_eq!(file_mode(&info.meta_path), 0o600);
@@ -748,7 +765,9 @@ fn stats_journal_emits_start_stats_stop_in_order_with_schema_v1() {
         .start("mirror0", "generic", 9000, Some(&sample_filter()))
         .expect("start event");
     journal.stats(&sample_stats(), 5).expect("stats event");
-    journal.stop(&sample_stats(), 6, "completed").expect("stop event");
+    journal
+        .stop(&sample_stats(), 6, "completed")
+        .expect("stop event");
     drop(journal);
 
     assert_eq!(file_mode(&path), 0o600);
@@ -757,7 +776,11 @@ fn stats_journal_emits_start_stats_stop_in_order_with_schema_v1() {
         .lines()
         .map(|line| serde_json::from_str(line).expect("every line is one JSON object"))
         .collect();
-    assert_eq!(events.len(), 3, "start, stats and stop are exactly three lines");
+    assert_eq!(
+        events.len(),
+        3,
+        "start, stats and stop are exactly three lines"
+    );
 
     assert_eq!(events[0]["event"], "start");
     assert_eq!(events[0]["schema_version"], SCHEMA_VERSION);
@@ -784,7 +807,8 @@ fn stats_journal_emits_start_stats_stop_in_order_with_schema_v1() {
 }
 
 #[test]
-fn stats_journal_error_event_precedes_stop_and_carries_a_human_message() {    let path = temp_path("error-events.jsonl");
+fn stats_journal_error_event_precedes_stop_and_carries_a_human_message() {
+    let path = temp_path("error-events.jsonl");
     let mut journal = StatsJournal::create(&path, "session-error").expect("journal is created");
     journal
         .start("mirror0", "native", 9000, None)
@@ -792,7 +816,9 @@ fn stats_journal_error_event_precedes_stop_and_carries_a_human_message() {    le
     journal
         .error("error", "resident memory exceeded the hard limit")
         .expect("error event");
-    journal.stop(&sample_stats(), 1, "error").expect("stop event");
+    journal
+        .stop(&sample_stats(), 1, "error")
+        .expect("stop event");
     drop(journal);
 
     let contents = std::fs::read_to_string(&path).expect("journal is readable");
