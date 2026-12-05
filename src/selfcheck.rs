@@ -370,7 +370,7 @@ fn probe_promisc(iface: &str) -> PromiscDetails {
 
 fn probe_xdp(iface: &str) -> XdpProbe {
     match AyaBackend::open(iface, crate::model::DEFAULT_SNAPLEN) {
-        Ok(backend) => {
+        Ok(mut backend) => {
             let mode = backend.mode();
             let cleanup = backend.finish();
             let cleanup_error = cleanup.err().map(|error| error.to_string());

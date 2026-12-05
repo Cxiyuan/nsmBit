@@ -56,7 +56,7 @@ pub struct CaptureArgs {
     pub no_promisc: bool,
 }
 
-fn parse_snaplen(value: &str) -> Result<u32, String> {
+pub(crate) fn parse_snaplen(value: &str) -> Result<u32, String> {
     let snaplen: u32 = value
         .parse()
         .map_err(|_| format!("snaplen must be an integer, got {value:?}"))?;

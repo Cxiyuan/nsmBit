@@ -462,7 +462,7 @@ class VethTopology:
 class CaptureProcess:
     """The probe under test, with its output written to a log file."""
 
-    def __init__(self, context, arguments, log_path):
+    def __init__(self, context, arguments, log_path, env=None):
         command = [context.probe]
         if context.probe_style == "subcommand":
             command.append("capture")
@@ -471,7 +471,7 @@ class CaptureProcess:
         self.log_path = log_path
         self.handle = open_private_log(log_path)
         self.process = subprocess.Popen(
-            command, stdout=self.handle, stderr=subprocess.STDOUT
+            command, stdout=self.handle, stderr=subprocess.STDOUT, env=env
         )
 
     def log(self):

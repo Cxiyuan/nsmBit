@@ -1,0 +1,384 @@
+name: Stage 1
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage1-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  stage1-unit:
+    name: stage1-unit (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Show toolchains
+        run: |
+          rustc --version
+          cargo --version
+          clang --version
+
+      - name: Run stage-1 contract tests
+        run: |
+          set -o pipefail
+          cargo test --locked --test stage1_contract 2>&1 | tee stage1-unit.log
+
+      - name: Upload test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-unit-log
+          path: stage1-unit.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  stage1-cli:
+    name: stage1-cli (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Show toolchains
+        run: |
+          rustc --version
+          cargo --version
+          clang --version
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # This script runs as the unprivileged runner user and uses sudo only for
+      # the interface-missing and output-directory cases. It verifies help,
+      # argument units/ranges, exit codes, messages and that failed starts leave
+      # no pcapng/meta/stats/partial file.
+      - name: Run CLI self-check and failure paths
+        run: |
+          set -o pipefail
+          umask 077
+          python3 tests/e2e/stage1_cli.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" 2>&1 | tee stage1-cli.log
+
+      - name: Upload CLI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-cli
+          path: |
+            artifacts/
+            stage1-cli.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  stage1-capture:
+    name: stage1-capture (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # Functional captures always pass --reserve-size 0: the production
+      # default is max(20 GiB, 10%), which is larger than a hosted runner's free
+      # space. The default reserve guard is verified separately in
+      # stage1-limits on a controlled 16 MiB tmpfs.
+      #
+      # shutdown-failures injects real write failures (symlink/directory stats
+      # path, ENOSPC tmpfs for start, RLIMIT_FSIZE for stop, rename blocked by a
+      # directory) to prove a failed journal create/start/stop or pcapng
+      # finalisation is never reported as success: exit 5, terminal meta, kept
+      # .partial. It runs in this job so the required check names do not change.
+      - name: Run capture, pcapng, meta/stats, signal and shutdown-failure scenarios
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage1_e2e.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario basic \
+            --scenario pcapng \
+            --scenario meta-stats \
+            --scenario signals \
+            --scenario shutdown-failures \
+            --os-label "${{ matrix.os }}" 2>&1 | tee "stage1-capture-${{ matrix.os }}.log"
+
+      - name: Upload stage-1 capture evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage1-capture-${{ matrix.os }}
+          artifacts-dir: artifacts
+          log-file: stage1-capture-${{ matrix.os }}.log
+          artifact-path: |
+            artifacts/
+            stage1-capture-${{ matrix.os }}.log
+
+  stage1-filters:
+    name: stage1-filters (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      - name: Run filter matrix (IPv4/IPv6/VLAN, protocol/address/port/AND)
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage1_e2e.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario filters \
+            --os-label "${{ matrix.os }}" 2>&1 | tee "stage1-filters-${{ matrix.os }}.log"
+
+      - name: Upload filter matrix evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage1-filters-${{ matrix.os }}
+          artifacts-dir: artifacts
+          log-file: stage1-filters-${{ matrix.os }}.log
+          artifact-path: |
+            artifacts/
+            stage1-filters-${{ matrix.os }}.log
+
+  stage1-limits:
+    name: stage1-limits (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      # Resource limits and the 512 MiB RSS guard apply to the shipped
+      # (release) binary, so this job measures the production artifact rather
+      # than the larger debug build. The CLI/filter/capture jobs still exercise
+      # the debug binary for faster feedback.
+      - name: Build release nsmbit
+        run: cargo build --release --locked --bin nsmbit
+
+      - name: Build test-only RSS pressure library
+        run: |
+          set -euo pipefail
+          cc -shared -fPIC -O2 -o "$RUNNER_TEMP/rss_pressure.so" tests/e2e/rss_pressure.c
+
+      - name: Run resource-limit, failure and disk-reserve scenarios
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage1_e2e.py \
+            --nsmbit "$PWD/target/release/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --rss-preload "$RUNNER_TEMP/rss_pressure.so" \
+            --scenario duration \
+            --scenario file-size \
+            --scenario ring-sizes \
+            --scenario ring-overflow \
+            --scenario attach-failure \
+            --scenario disk-reserve \
+            --scenario rss-guard \
+            --os-label "${{ matrix.os }}" 2>&1 | tee "stage1-limits-${{ matrix.os }}.log"
+
+      - name: Upload resource-limit evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage1-limits-${{ matrix.os }}
+          artifacts-dir: artifacts
+          log-file: stage1-limits-${{ matrix.os }}.log
+          artifact-path: |
+            artifacts/
+            stage1-limits-${{ matrix.os }}.log
+
+  # Functional throughput record only. This job asserts internal consistency
+  # (captured + drops == sent, peer received every frame) but deliberately has
+  # no pps/byte threshold and is not a gate. It is not a real 1G link and not a
+  # real NIC (D-007).
+  stage1-throughput-record:
+    name: stage1-throughput-record (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      - name: Record functional veth throughput
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage1_e2e.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario throughput \
+            --os-label "ubuntu-24.04-veth-functional-record" 2>&1 | tee stage1-throughput.log
+
+      - name: Upload throughput record
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage1-throughput
+          artifacts-dir: artifacts
+          log-file: stage1-throughput.log
+          artifact-path: |
+            artifacts/
+            stage1-throughput.log
+
+  stage1-package:
+    name: stage1-package (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build release nsmbit
+        run: cargo build --release --locked --bin nsmbit
+
+      - name: Build the stage-1 binary package
+        run: |
+          set -o pipefail
+          scripts/ci/package-nsmbit.sh dist target/release/nsmbit 2>&1 | tee stage1-package-build.log
+          package_tar="$(ls dist/nsmbit-*-linux-x86_64.tar.gz)"
+          test -s "$package_tar"
+          test -s "${package_tar}.sha256"
+          test -s dist/nsmbit-linux-x86_64
+          test -s dist/nsmbit-linux-x86_64.sha256
+          echo "NSMBIT_PACKAGE_TAR=$package_tar" >> "$GITHUB_ENV"
+
+      - name: Verify package checksums and contents
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c "$(basename "$NSMBIT_PACKAGE_TAR").sha256"
+          sha256sum -c nsmbit-linux-x86_64.sha256
+          tar -tzf "$(basename "$NSMBIT_PACKAGE_TAR")" | grep -E '(/nsmbit|/USAGE.txt|/SHA256SUMS)$'
+
+      - name: Upload the downloadable nsmbit package
+        uses: actions/upload-artifact@v4
+        with:
+          name: nsmbit-package-ubuntu-24.04
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Unpack and smoke-test the packaged binary
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nsmbit-pkg"
+          tar -xzf "$NSMBIT_PACKAGE_TAR" -C "$RUNNER_TEMP/nsmbit-pkg"
+          package_name="$(basename "$NSMBIT_PACKAGE_TAR" .tar.gz)"
+          pkg_dir="$RUNNER_TEMP/nsmbit-pkg/$package_name"
+          test -d "$pkg_dir"
+          test -x "$pkg_dir/nsmbit"
+          "$pkg_dir/nsmbit" --version
+          "$pkg_dir/nsmbit" capture --help > /dev/null
+          echo "NSMBIT_PACKAGED_BIN=$pkg_dir/nsmbit" >> "$GITHUB_ENV"
+
+      - name: Run the packaged binary on a veth pair
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage1_e2e.py \
+            --nsmbit "$NSMBIT_PACKAGED_BIN" \
+            --artifacts "$PWD/pkg-artifacts" \
+            --scenario basic \
+            --os-label "ubuntu-24.04-packaged" 2>&1 | tee stage1-package-smoke.log
+
+      - name: Upload package smoke evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage1-package-smoke
+          artifacts-dir: pkg-artifacts
+          log-file: stage1-package-smoke.log
+          artifact-path: |
+            pkg-artifacts/
+            stage1-package-smoke.log
+
+      - name: Upload package build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-package-build-log
+          path: stage1-package-build.log
+          if-no-files-found: warn
+          retention-days: 7
