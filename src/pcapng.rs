@@ -31,6 +31,13 @@ const EPB_FLAGS: u16 = 2;
 /// `.pcapng` under the user's requested name. Both the temporary and the final
 /// file are owner-only (0600); `rename(2)` keeps the inode and its mode, so the
 /// final file is never more permissive than the temporary one.
+///
+/// If finalisation itself fails (for example the disk fills during `flush` or
+/// the rename cannot be completed), the temporary file is kept: it already
+/// holds captured traffic and the product contract forbids discarding existing
+/// capture data on a disk-full or shutdown failure. The returned error names
+/// the surviving partial file so an operator can recover it; only `abort()`,
+/// used for sessions that never published user-visible data, removes it.
 pub struct PcapNgWriter {
     out: Option<BufWriter<File>>,
     temp_path: PathBuf,
@@ -143,22 +150,34 @@ impl PcapNgWriter {
         Ok(())
     }
 
+    /// Flushes, syncs and renames the temporary file into place.
+    ///
+    /// On failure the temporary file is deliberately preserved: the bytes
+    /// already written to it are the only copy of the captured traffic, and a
+    /// disk-full or shutdown failure must not destroy captured data. The
+    /// returned error carries the partial file path so the operator can
+    /// recover it. `Drop` must not remove it either, hence `finished = true`.
     pub fn finish(mut self) -> Result<(), ProbeError> {
-        let result = self.finish_inner();
-        if result.is_err() {
-            // The temporary file is incomplete, so it must not survive a failed
-            // finalisation. It is never visible under the requested name.
-            self.finished = true;
-            if let Err(error) = std::fs::remove_file(&self.temp_path) {
-                if error.kind() != io::ErrorKind::NotFound {
-                    eprintln!(
-                        "warning: failed to remove partial pcapng {}: {error}",
-                        self.temp_path.display()
-                    );
+        match self.finish_inner() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.finished = true;
+                let message = format!(
+                    "{error}; capture file finalisation failed, so the captured data was kept in \
+                     the partial file {} for recovery and was not published as {}",
+                    self.temp_path.display(),
+                    self.final_path.display()
+                );
+                eprintln!("warning: {message}");
+                // Preserve the original class (internal vs. I/O) so the exit
+                // code still reflects the real failure.
+                if matches!(error, ProbeError::Internal(_)) {
+                    Err(internal(message))
+                } else {
+                    Err(io_error(message))
                 }
             }
         }
-        result
     }
 
     fn finish_inner(&mut self) -> Result<(), ProbeError> {

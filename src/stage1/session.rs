@@ -302,6 +302,10 @@ fn run_session(
     {
         Ok(journal) => journal,
         Err(error) => {
+            // `write_running` already published `status: "running"`; replace it
+            // with a terminal state before unwinding so a polling engine never
+            // sees a live session after this process has exited.
+            publish_abort_meta(&info, &stats, start_wall, &error);
             abort_setup(Some(writer), &mut backend);
             return Err(error);
         }
@@ -324,6 +328,8 @@ fn run_session(
         if let Some(path) = &config.stats_json {
             let _ = std::fs::remove_file(path);
         }
+        // Same rule as above: a running marker must not survive the exit.
+        publish_abort_meta(&info, &stats, start_wall, &error);
         abort_setup(Some(writer), &mut backend);
         return Err(error);
     }
@@ -430,6 +436,8 @@ fn finish_session(
         reason.as_str(),
         primary_error.as_deref(),
     ) {
+        // The running marker must not outlive the process.
+        discard_stale_running_meta(info);
         failures.push(error);
         reason = ExitReason::Error;
     }
@@ -438,12 +446,18 @@ fn finish_session(
         if reason == ExitReason::Error {
             if let Some(message) = failures.first().map(|error| error.to_string()) {
                 if let Err(error) = journal.error(reason.as_str(), &message) {
-                    eprintln!("warning: failed to append error event: {error}");
+                    // A failed event is a failed write: it must not be hidden
+                    // or turned into a successful exit.
+                    failures.push(error);
+                    reason = ExitReason::Error;
                 }
             }
         }
         if let Err(error) = journal.stop(stats, duration_seconds, reason.as_str()) {
-            eprintln!("warning: failed to append stop event: {error}");
+            // The `stop` event is part of the contract; losing it is a write
+            // failure, so the process must exit non-zero.
+            failures.push(error);
+            reason = ExitReason::Error;
         }
     }
 
@@ -476,6 +490,52 @@ fn abort_setup(writer: Option<PcapNgWriter>, backend: &mut AyaBackend) {
     }
     if let Err(error) = backend.finish() {
         eprintln!("warning: failed to detach XDP during setup cleanup: {error}");
+    }
+}
+
+/// Replaces a `.meta.json` that already says `status: "running"` with a
+/// terminal document before a session that failed after `write_running` exits.
+///
+/// Replacement with `status: "finished"` / `exit_reason: "error"` is attempted
+/// first. If that write fails (for example because the disk is full), the stale
+/// running marker is removed instead: either way a dead process must not leave
+/// an engine believing the session is still capturing.
+fn publish_abort_meta(
+    info: &SessionInfo,
+    stats: &CaptureStats,
+    start_wall: SystemTime,
+    error: &ProbeError,
+) {
+    let message = error.to_string();
+    if let Err(meta_error) = info.write_final(
+        stats,
+        start_wall,
+        SystemTime::now(),
+        ExitReason::Error.as_str(),
+        Some(&message),
+    ) {
+        eprintln!(
+            "warning: cannot record final metadata for {}: {meta_error}",
+            info.meta_path.display()
+        );
+        discard_stale_running_meta(info);
+    }
+}
+
+/// Removes a `.meta.json` that still says `status: "running"` after the final
+/// write failed. Leaving it in place would make the engine believe a dead
+/// session is still capturing.
+fn discard_stale_running_meta(info: &SessionInfo) {
+    match std::fs::remove_file(&info.meta_path) {
+        Ok(()) => eprintln!(
+            "warning: removed the stale running metadata {}",
+            info.meta_path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!(
+            "warning: cannot remove stale running metadata {}: {error}",
+            info.meta_path.display()
+        ),
     }
 }
 
