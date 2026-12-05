@@ -1,0 +1,720 @@
+//! `nsmbit capture` session orchestration.
+//!
+//! Ordering is deliberate:
+//!
+//! 1. validate arguments before touching the system;
+//! 2. check privileges, interface, kernel and disk reserve;
+//! 3. enable promisc, attach XDP, create the pcapng temporary file;
+//! 4. write the running `.meta.json` and the `start` event;
+//! 5. capture until duration/file-size/signal/disk-full/memory limit;
+//! 6. finalise in the safe order: pcapng first (never lose captured data),
+//!    then drop counters, detach XDP, restore promisc, final metadata, events.
+//!
+//! Setup failures unwind everything already acquired and never publish a
+//! half-written pcapng: the writer keeps a 0600 temporary sibling until the
+//! capture finishes cleanly.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use super::cli::CaptureArgs;
+use super::filter::PacketFilter;
+use super::ids::new_session_id;
+use super::journal::StatsJournal;
+use super::limits;
+use super::meta::{CaptureStats, SessionInfo};
+use super::RingBufferObject;
+use crate::backend::aya_backend::AyaBackend;
+use crate::capture::{
+    check_interface, check_kernel, install_signal_handlers, monotonic_timestamp_ns, require_root,
+    stop_requested, wall_clock_offset_ns, POLL_SLICE,
+};
+use crate::error::{interface, io as io_error, usage, ProbeError};
+use crate::model::{parse_record, Mode};
+use crate::net::{self, PromiscGuard};
+use crate::pcapng::PcapNgWriter;
+use crate::sysinfo;
+
+#[derive(Debug, Clone)]
+struct Config {
+    iface: String,
+    output: PathBuf,
+    meta_path: PathBuf,
+    stats_json: Option<PathBuf>,
+    duration: Duration,
+    max_file_size: u64,
+    snaplen: u32,
+    filter: Option<PacketFilter>,
+    ring_buffer_bytes: u32,
+    reserve_size: Option<u64>,
+    stats_interval: Duration,
+    set_promisc: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitReason {
+    Signal,
+    Duration,
+    FileSize,
+    DiskFull,
+    Error,
+}
+
+impl ExitReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Signal => "signal",
+            Self::Duration => "duration",
+            Self::FileSize => "file_size",
+            Self::DiskFull => "disk_full",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Runs the stage-1 capture command and returns the process exit code.
+///
+/// Errors returned here are setup/validation failures; they are mapped to the
+/// exit-code contract by the binary. Once the capture loop has started, the
+/// session always finalises its files and returns a code instead of an `Err`.
+pub fn run(args: CaptureArgs, objects: &[RingBufferObject]) -> Result<i32, ProbeError> {
+    let config = build_config(args)?;
+    let object = objects
+        .iter()
+        .find(|candidate| candidate.bytes == config.ring_buffer_bytes)
+        .ok_or_else(|| {
+            usage(format!(
+                "no eBPF object was built for a {} ring buffer; supported sizes are 64MB, \
+                 128MB and 256MB",
+                limits::format_bytes(u64::from(config.ring_buffer_bytes))
+            ))
+        })?;
+
+    require_root()?;
+    let ifindex = check_interface(&config.iface)?;
+    check_platform()?;
+    ensure_output_directory(&config)?;
+
+    let parent = output_parent(&config.output);
+    let space = limits::disk_space(parent)?;
+    let reserve_bytes = config
+        .reserve_size
+        .unwrap_or_else(|| limits::default_reserve_bytes(space.total_bytes));
+    if space.free_bytes < reserve_bytes {
+        return Err(io_error(format!(
+            "not enough free space on {}: {} available, but {} must stay free for the analysis \
+             engine, frontend and system (20 GiB or 10% of the filesystem, whichever is larger); \
+             free space, choose another --output filesystem, or lower --reserve-size",
+            parent.display(),
+            limits::format_bytes(space.free_bytes),
+            limits::format_bytes(reserve_bytes)
+        )));
+    }
+
+    install_signal_handlers()?;
+    run_session(&config, object, ifindex, reserve_bytes)
+}
+
+fn build_config(args: CaptureArgs) -> Result<Config, ProbeError> {
+    net::validate_iface_name(&args.iface)?;
+
+    if args.duration == 0 || args.duration > limits::MAX_DURATION_SECONDS {
+        return Err(usage(format!(
+            "--duration must be between 1 and {} seconds",
+            limits::MAX_DURATION_SECONDS
+        )));
+    }
+    if args.max_file_size == 0 {
+        return Err(usage("--max-file-size must be greater than zero"));
+    }
+    if !(crate::model::MIN_SNAPLEN..=crate::model::MAX_SNAPLEN).contains(&args.snaplen) {
+        return Err(usage(format!(
+            "--snaplen must be between {} and {}",
+            crate::model::MIN_SNAPLEN,
+            crate::model::MAX_SNAPLEN
+        )));
+    }
+    if args.stats_interval == 0 {
+        return Err(usage("--stats-interval must be at least 1 second"));
+    }
+
+    if args.output.file_name().is_none() {
+        return Err(usage("--output must name a file, for example /var/tmp/mirror0.pcapng"));
+    }
+    if args.output.is_dir() {
+        return Err(usage(format!(
+            "--output {} is a directory; pass a pcapng file path",
+            args.output.display()
+        )));
+    }
+
+    let meta_path = SessionInfo::meta_path_for(&args.output);
+    if meta_path == args.output {
+        return Err(usage(
+            "--output must not already use the .meta.json suffix; choose a .pcapng path",
+        ));
+    }
+    if let Some(stats_json) = &args.stats_json {
+        if stats_json == &args.output || stats_json == &meta_path {
+            return Err(usage(
+                "--stats-json must differ from --output and from the derived .meta.json path",
+            ));
+        }
+        let parent = output_parent(stats_json);
+        if !parent.is_dir() {
+            return Err(usage(format!(
+                "stats event directory {} does not exist; create it or choose another --stats-json path",
+                parent.display()
+            )));
+        }
+    }
+
+    let filter = match &args.filter {
+        Some(expression) => Some(PacketFilter::parse(expression)?),
+        None => None,
+    };
+
+    Ok(Config {
+        iface: args.iface,
+        output: args.output,
+        meta_path,
+        stats_json: args.stats_json,
+        duration: Duration::from_secs(args.duration),
+        max_file_size: args.max_file_size,
+        snaplen: args.snaplen,
+        filter,
+        ring_buffer_bytes: args.ring_buffer,
+        reserve_size: args.reserve_size,
+        stats_interval: Duration::from_secs(args.stats_interval),
+        set_promisc: !args.no_promisc,
+    })
+}
+
+fn check_platform() -> Result<(), ProbeError> {
+    // check_kernel() rejects kernels older than 5.18 with an explicit message.
+    check_kernel()?;
+    if !Path::new("/sys/kernel/btf/vmlinux").exists() {
+        eprintln!(
+            "warning: /sys/kernel/btf/vmlinux is missing; loading eBPF may fail on kernels built \
+             without CONFIG_DEBUG_INFO_BTF"
+        );
+    }
+    Ok(())
+}
+
+fn output_parent(output: &Path) -> &Path {
+    match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn ensure_output_directory(config: &Config) -> Result<(), ProbeError> {
+    let parent = output_parent(&config.output);
+    if !parent.is_dir() {
+        return Err(usage(format!(
+            "output directory {} does not exist; create it or choose another --output path",
+            parent.display()
+        )));
+    }
+    Ok(())
+}
+
+fn run_session(
+    config: &Config,
+    object: &RingBufferObject,
+    ifindex: u32,
+    reserve_bytes: u64,
+) -> Result<i32, ProbeError> {
+    let promisc_guard = if config.set_promisc {
+        Some(PromiscGuard::enable(&config.iface)?)
+    } else {
+        None
+    };
+    let promisc_enabled = match net::read_promisc(&config.iface) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            eprintln!(
+                "warning: cannot read IFF_PROMISC state for {}: {error}",
+                config.iface
+            );
+            config.set_promisc
+        }
+    };
+
+    let mut backend = match AyaBackend::open_with_object(
+        &config.iface,
+        config.snaplen,
+        object.object,
+        config.ring_buffer_bytes,
+    ) {
+        Ok(backend) => backend,
+        Err(error) => {
+            drop(promisc_guard);
+            return Err(explain_attach_failure(error, &config.iface));
+        }
+    };
+    let mode = backend.mode();
+
+    let mut writer = match PcapNgWriter::create(
+        &config.output,
+        &config.iface,
+        config.snaplen,
+        env!("CARGO_PKG_VERSION"),
+    ) {
+        Ok(writer) => writer,
+        Err(error) => {
+            abort_setup(None, &mut backend);
+            return Err(error);
+        }
+    };
+
+    let session_id = new_session_id();
+    let info = SessionInfo {
+        output: config.output.clone(),
+        meta_path: config.meta_path.clone(),
+        stats_jsonl: config.stats_json.clone(),
+        session_id: session_id.clone(),
+        interface: config.iface.clone(),
+        xdp_mode: mode,
+        promisc: promisc_enabled,
+        snaplen: config.snaplen,
+        ring_buffer_bytes: backend.ring_buffer_bytes(),
+        filter: config.filter.clone(),
+    };
+
+    let start_wall = SystemTime::now();
+    let start = Instant::now();
+    let mut stats = CaptureStats::default();
+
+    if let Err(error) = info.write_running(&stats, start_wall, Duration::ZERO) {
+        abort_setup(Some(writer), &mut backend);
+        return Err(error);
+    }
+
+    let mut journal = match config
+        .stats_json
+        .as_ref()
+        .map(|path| StatsJournal::create(path, &session_id))
+        .transpose()
+    {
+        Ok(journal) => journal,
+        Err(error) => {
+            abort_setup(Some(writer), &mut backend);
+            return Err(error);
+        }
+    };
+
+    let start_error = match journal.as_mut() {
+        Some(journal) => journal
+            .start(
+                &config.iface,
+                mode.as_str(),
+                config.snaplen,
+                config.filter.as_ref(),
+            )
+            .err(),
+        None => None,
+    };
+    if let Some(error) = start_error {
+        journal = None;
+        if let Some(path) = &config.stats_json {
+            let _ = std::fs::remove_file(path);
+        }
+        abort_setup(Some(writer), &mut backend);
+        return Err(error);
+    }
+
+    let start_drops = match backend.drops() {
+        Ok(drops) => drops.to_string(),
+        Err(error) => {
+            eprintln!("warning: cannot read XDP drop counters at startup: {error}");
+            "unknown".to_string()
+        }
+    };
+    print_startup(config, ifindex, mode, promisc_enabled, &start_drops);
+    warn_environment(config, mode);
+
+    let loop_result = capture_loop(
+        &mut backend,
+        &mut writer,
+        journal.as_mut(),
+        config,
+        &mut stats,
+        start,
+        reserve_bytes,
+    );
+
+    Ok(finish_session(
+        config,
+        mode,
+        &info,
+        &mut backend,
+        writer,
+        journal,
+        &mut stats,
+        start_wall,
+        loop_result,
+        promisc_guard,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_session(
+    config: &Config,
+    mode: Mode,
+    info: &SessionInfo,
+    backend: &mut AyaBackend,
+    writer: PcapNgWriter,
+    mut journal: Option<StatsJournal>,
+    stats: &mut CaptureStats,
+    start_wall: SystemTime,
+    loop_result: Result<ExitReason, ProbeError>,
+    promisc_guard: Option<PromiscGuard>,
+) -> i32 {
+    let mut failures: Vec<ProbeError> = Vec::new();
+    let mut reason = match loop_result {
+        Ok(reason) => reason,
+        Err(error) => {
+            failures.push(error);
+            ExitReason::Error
+        }
+    };
+
+    let kernel_drops = match backend.drops() {
+        Ok(drops) => drops,
+        Err(error) => {
+            failures.push(error);
+            // A drop counter that cannot be read must not be reported as
+            // "drops = user drops only": that would hide mirror loss.
+            reason = ExitReason::Error;
+            0
+        }
+    };
+    stats.drops = kernel_drops.saturating_add(stats.user_drops);
+
+    // Persist captured data before detaching anything.
+    if let Err(error) = writer.finish() {
+        failures.push(error);
+        if reason != ExitReason::DiskFull {
+            reason = ExitReason::Error;
+        }
+    }
+
+    if let Err(error) = backend.finish() {
+        failures.push(error);
+        reason = ExitReason::Error;
+    }
+
+    if let Some(guard) = promisc_guard {
+        if let Err(error) = guard.restore() {
+            failures.push(error);
+            reason = ExitReason::Error;
+        }
+    }
+
+    let end_wall = SystemTime::now();
+    let duration_seconds = end_wall
+        .duration_since(start_wall)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    let primary_error = failures.first().map(|error| error.to_string());
+
+    if let Err(error) = info.write_final(
+        stats,
+        start_wall,
+        end_wall,
+        reason.as_str(),
+        primary_error.as_deref(),
+    ) {
+        failures.push(error);
+        reason = ExitReason::Error;
+    }
+
+    if let Some(journal) = journal.as_mut() {
+        if reason == ExitReason::Error {
+            if let Some(message) = failures.first().map(|error| error.to_string()) {
+                if let Err(error) = journal.error(reason.as_str(), &message) {
+                    eprintln!("warning: failed to append error event: {error}");
+                }
+            }
+        }
+        if let Err(error) = journal.stop(stats, duration_seconds, reason.as_str()) {
+            eprintln!("warning: failed to append stop event: {error}");
+        }
+    }
+
+    for failure in &failures {
+        eprintln!("error: {failure}");
+    }
+    print_summary(config, stats, mode, reason, kernel_drops, duration_seconds);
+
+    exit_code_for(reason, &failures)
+}
+
+fn exit_code_for(reason: ExitReason, failures: &[ProbeError]) -> i32 {
+    match reason {
+        ExitReason::Signal | ExitReason::Duration | ExitReason::FileSize => 0,
+        ExitReason::DiskFull => 5,
+        ExitReason::Error => failures
+            .iter()
+            .map(ProbeError::exit_code)
+            .find(|code| *code != 0)
+            .unwrap_or(6),
+    }
+}
+
+/// Unwinds a partially built session: removes the pcapng temporary file and
+/// detaches the XDP program. Promisc restoration is handled by `PromiscGuard`'s
+/// `Drop` on the caller's early-return path.
+fn abort_setup(writer: Option<PcapNgWriter>, backend: &mut AyaBackend) {
+    if let Some(writer) = writer {
+        writer.abort();
+    }
+    if let Err(error) = backend.finish() {
+        eprintln!("warning: failed to detach XDP during setup cleanup: {error}");
+    }
+}
+
+fn explain_attach_failure(error: ProbeError, iface: &str) -> ProbeError {
+    match error {
+        ProbeError::Interface(message) if message.contains("already attached") => interface(format!(
+            "an XDP program is already attached to {iface}, possibly left by an earlier nsmbit run \
+             that was killed; inspect it with `ip link show dev {iface}` and detach a stale program \
+             with `sudo ip link set dev {iface} xdp off`, then retry; details: {message}"
+        )),
+        other => other,
+    }
+}
+
+fn capture_loop(
+    backend: &mut AyaBackend,
+    writer: &mut PcapNgWriter,
+    mut journal: Option<&mut StatsJournal>,
+    config: &Config,
+    stats: &mut CaptureStats,
+    start: Instant,
+    reserve_bytes: u64,
+) -> Result<ExitReason, ProbeError> {
+    let offset_ns = wall_clock_offset_ns();
+    let mut last_timestamp_ns = i64::MIN;
+    let mut last_health_check = Instant::now();
+    let mut last_stats = Instant::now();
+    let mut file_limit_reached = false;
+    let mut write_error: Option<ProbeError> = None;
+
+    loop {
+        // The callback mutably borrows the counters and writer. Ending its
+        // scope before the loop reads them satisfies the borrow checker and
+        // mirrors the stage-0 capture loop.
+        {
+            let mut callback = |data: &[u8]| -> bool {
+                let Some(record) = parse_record(data) else {
+                    stats.user_drops = stats.user_drops.saturating_add(1);
+                    return true;
+                };
+
+                if let Some(filter) = &config.filter {
+                    if !filter.matches(record.payload) {
+                        stats.filtered = stats.filtered.saturating_add(1);
+                        return true;
+                    }
+                }
+
+                let captured_len = record.payload.len().min(config.snaplen as usize) as u32;
+                let next_size = writer.next_packet_bytes(captured_len);
+                if writer.written_bytes().saturating_add(next_size) > config.max_file_size {
+                    file_limit_reached = true;
+                    return false;
+                }
+
+                // Timestamps must never go backwards in the output file, even
+                // if records from different queues arrive slightly out of
+                // order.
+                let mut timestamp = monotonic_timestamp_ns(offset_ns, record.ts_ns);
+                if timestamp < last_timestamp_ns {
+                    timestamp = last_timestamp_ns;
+                }
+                let original_len = record.orig_len.max(captured_len);
+                if let Err(error) = writer.write_packet(timestamp, original_len, record.payload) {
+                    write_error = Some(error);
+                    return false;
+                }
+
+                last_timestamp_ns = timestamp;
+                stats.packets = stats.packets.saturating_add(1);
+                stats.bytes = stats.bytes.saturating_add(u64::from(captured_len));
+                true
+            };
+
+            backend.poll(POLL_SLICE, &mut callback)?;
+        }
+
+        if let Some(error) = write_error {
+            // A failed write is usually ENOSPC; report it as disk_full when
+            // the reserve line has actually been crossed.
+            if let Ok(space) = limits::disk_space(output_parent(&config.output)) {
+                if space.free_bytes < reserve_bytes {
+                    return Ok(ExitReason::DiskFull);
+                }
+            }
+            return Err(error);
+        }
+        if file_limit_reached {
+            return Ok(ExitReason::FileSize);
+        }
+        if stop_requested() {
+            return Ok(ExitReason::Signal);
+        }
+        if start.elapsed() >= config.duration {
+            return Ok(ExitReason::Duration);
+        }
+
+        let now = Instant::now();
+        if now.duration_since(last_health_check) >= Duration::from_secs(1) {
+            last_health_check = now;
+
+            let space = limits::disk_space(output_parent(&config.output))?;
+            if space.free_bytes < reserve_bytes {
+                return Ok(ExitReason::DiskFull);
+            }
+
+            if let Some(rss) = limits::read_rss_bytes() {
+                if rss > limits::MEMORY_LIMIT_BYTES {
+                    return Err(io_error(format!(
+                        "resident memory {} exceeds the {} hard limit; stopping the capture",
+                        limits::format_bytes(rss),
+                        limits::format_bytes(limits::MEMORY_LIMIT_BYTES)
+                    )));
+                }
+            }
+        }
+
+        if now.duration_since(last_stats) >= config.stats_interval {
+            last_stats = now;
+            let kernel_drops = backend.drops()?;
+            stats.drops = kernel_drops.saturating_add(stats.user_drops);
+            let elapsed_seconds = start.elapsed().as_secs();
+            println!(
+                "stats elapsed_seconds={elapsed_seconds} mode={} packets={} bytes={} drops={} \
+                 kernel_drops={kernel_drops} user_drops={} filtered={}",
+                backend.mode().as_str(),
+                stats.packets,
+                stats.bytes,
+                stats.drops,
+                stats.user_drops,
+                stats.filtered
+            );
+            if let Some(journal) = journal.as_deref_mut() {
+                if let Err(error) = journal.stats(stats, elapsed_seconds) {
+                    if let Ok(space) = limits::disk_space(output_parent(&config.output)) {
+                        if space.free_bytes < reserve_bytes {
+                            return Ok(ExitReason::DiskFull);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+fn print_startup(
+    config: &Config,
+    ifindex: u32,
+    mode: Mode,
+    promisc: bool,
+    kernel_drops: &str,
+) {
+    let kernel = sysinfo::kernel_info().release;
+    let mtu = net::read_mtu(&config.iface)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let filter = config
+        .filter
+        .as_ref()
+        .map(|filter| filter.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    println!(
+        "backend=aya mode={} interface={} ifindex={ifindex} kernel={kernel} promisc={} \
+         snaplen={} ring_buffer_bytes={} mtu={mtu} filter={filter} drops={kernel_drops} output={}",
+        mode.as_str(),
+        config.iface,
+        if promisc { "on" } else { "off" },
+        config.snaplen,
+        config.ring_buffer_bytes,
+        config.output.display()
+    );
+}
+
+fn warn_environment(config: &Config, mode: Mode) {
+    if mode == Mode::Generic {
+        eprintln!(
+            "warning: XDP is attached in generic (SKB) mode: replicas are copied in software, so \
+             throughput is lower than native mode"
+        );
+    }
+
+    if let Some(mtu) = net::read_mtu(&config.iface) {
+        if config.snaplen > mtu.saturating_add(18) {
+            eprintln!(
+                "warning: snaplen {} exceeds interface MTU + Ethernet/VLAN overhead ({}); jumbo \
+                 frames will not reach XDP until the mirror port and path use a larger MTU",
+                config.snaplen,
+                mtu.saturating_add(18)
+            );
+        }
+    }
+
+    let vlan = net::query_vlan_offload(&config.iface);
+    if vlan
+        .rx_vlan_offload
+        .as_deref()
+        .is_some_and(|value| value.starts_with("on"))
+    {
+        eprintln!(
+            "warning: rx-vlan-offload is on for {}; VLAN tags may be stripped before XDP. Disable \
+             RX VLAN offload on the mirror port if tags must be preserved.",
+            config.iface
+        );
+    }
+
+    if let Ok(flags) = net::read_flags(&config.iface) {
+        if flags & libc::IFF_UP as libc::c_short == 0 {
+            eprintln!(
+                "warning: interface {} is administratively down; no mirrored traffic will arrive",
+                config.iface
+            );
+        }
+    }
+}
+
+fn print_summary(
+    config: &Config,
+    stats: &CaptureStats,
+    mode: Mode,
+    reason: ExitReason,
+    kernel_drops: u64,
+    duration_seconds: u64,
+) {
+    let stats_jsonl = config
+        .stats_json
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "none".to_string());
+    println!(
+        "capture_complete reason={} mode={} packets={} bytes={} drops={} kernel_drops={} \
+         user_drops={} filtered={} duration_seconds={duration_seconds} pcapng={} meta={} \
+         stats_jsonl={stats_jsonl}",
+        reason.as_str(),
+        mode.as_str(),
+        stats.packets,
+        stats.bytes,
+        stats.drops,
+        kernel_drops,
+        stats.user_drops,
+        stats.filtered,
+        config.output.display(),
+        config.meta_path.display()
+    );
+}

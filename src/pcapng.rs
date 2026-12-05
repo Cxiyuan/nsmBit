@@ -36,6 +36,7 @@ pub struct PcapNgWriter {
     temp_path: PathBuf,
     final_path: PathBuf,
     snaplen: u32,
+    written_bytes: u64,
     finished: bool,
 }
 
@@ -54,25 +55,51 @@ impl PcapNgWriter {
         let mut out = BufWriter::new(file);
 
         let app = format!("nsmbit-probe {app_version}");
-        if let Err(error) = write_section_header(&mut out, &app)
-            .and_then(|()| write_interface_description(&mut out, iface, snaplen))
-            .and_then(|()| out.flush())
-        {
-            drop(out);
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(io_error(format!(
-                "cannot initialise pcapng file {}: {error}",
-                path.display()
-            )));
-        }
+        let initialised = write_section_header(&mut out, &app)
+            .and_then(|shb_len| {
+                write_interface_description(&mut out, iface, snaplen)
+                    .map(|idb_len| shb_len + idb_len)
+            })
+            .and_then(|written| out.flush().map(|()| written));
+        let written_bytes = match initialised {
+            Ok(written) => written,
+            Err(error) => {
+                drop(out);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(io_error(format!(
+                    "cannot initialise pcapng file {}: {error}",
+                    path.display()
+                )));
+            }
+        };
 
         Ok(Self {
             out: Some(out),
             temp_path,
             final_path: path.to_path_buf(),
             snaplen,
+            written_bytes,
             finished: false,
         })
+    }
+
+    /// Bytes already handed to the kernel for this file (section header,
+    /// interface description and every packet block). Buffered bytes that have
+    /// not been flushed yet are included, so the value is an upper bound on the
+    /// current on-disk size and is suitable for enforcing `--max-file-size`.
+    pub fn written_bytes(&self) -> u64 {
+        self.written_bytes
+    }
+
+    /// Total block size that writing one packet with `captured_len` payload
+    /// bytes will add. The caller uses it to stop *before* the configured file
+    /// size limit is exceeded instead of overshooting by one packet.
+    pub fn next_packet_bytes(&self, captured_len: u32) -> u64 {
+        let cap_len = captured_len.min(self.snaplen) as u64;
+        let padded_body = 20 + cap_len;
+        let padded_body = padded_body.div_ceil(4) * 4;
+        let body = padded_body + 8 /* EPB_FLAGS option */ + 4 /* opt_endofopt */;
+        body + 12 /* block type + two length fields */
     }
 
     pub fn write_packet(
@@ -101,6 +128,7 @@ impl PcapNgWriter {
         push_option(&mut body, EPB_FLAGS, &flags.to_le_bytes());
         push_option(&mut body, OPT_ENDOFOPT, &[]);
 
+        let block_bytes = self.next_packet_bytes(captured_len as u32);
         let out = self
             .out
             .as_mut()
@@ -110,10 +138,30 @@ impl PcapNgWriter {
                 "failed to write packet to {}: {error}",
                 self.final_path.display()
             ))
-        })
+        })?;
+        self.written_bytes = self.written_bytes.saturating_add(block_bytes);
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<(), ProbeError> {
+        let result = self.finish_inner();
+        if result.is_err() {
+            // The temporary file is incomplete, so it must not survive a failed
+            // finalisation. It is never visible under the requested name.
+            self.finished = true;
+            if let Err(error) = std::fs::remove_file(&self.temp_path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    eprintln!(
+                        "warning: failed to remove partial pcapng {}: {error}",
+                        self.temp_path.display()
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    fn finish_inner(&mut self) -> Result<(), ProbeError> {
         let mut out = self
             .out
             .take()
@@ -168,7 +216,7 @@ impl Drop for PcapNgWriter {
     }
 }
 
-fn write_section_header(out: &mut impl Write, app: &str) -> io::Result<()> {
+fn write_section_header(out: &mut impl Write, app: &str) -> io::Result<u64> {
     let mut body = Vec::new();
     body.extend_from_slice(&0x1A2B_3C4Du32.to_le_bytes()); // byte-order magic
     body.extend_from_slice(&1u16.to_le_bytes()); // major
@@ -181,7 +229,7 @@ fn write_section_header(out: &mut impl Write, app: &str) -> io::Result<()> {
     write_block(out, BLOCK_SHB, &body)
 }
 
-fn write_interface_description(out: &mut impl Write, iface: &str, snaplen: u32) -> io::Result<()> {
+fn write_interface_description(out: &mut impl Write, iface: &str, snaplen: u32) -> io::Result<u64> {
     let mut body = Vec::new();
     body.extend_from_slice(&LINKTYPE_ETHERNET.to_le_bytes());
     body.extend_from_slice(&0u16.to_le_bytes()); // reserved
@@ -203,7 +251,7 @@ fn push_option(body: &mut Vec<u8>, code: u16, value: &[u8]) {
     }
 }
 
-fn write_block(out: &mut impl Write, block_type: u32, body: &[u8]) -> io::Result<()> {
+fn write_block(out: &mut impl Write, block_type: u32, body: &[u8]) -> io::Result<u64> {
     if !body.len().is_multiple_of(4) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -220,5 +268,5 @@ fn write_block(out: &mut impl Write, block_type: u32, body: &[u8]) -> io::Result
     out.write_all(&total_length.to_le_bytes())?;
     out.write_all(body)?;
     out.write_all(&total_length.to_le_bytes())?;
-    Ok(())
+    Ok(u64::from(total_length))
 }

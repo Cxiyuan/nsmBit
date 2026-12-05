@@ -3,10 +3,14 @@ name = "nsmbit-probe"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.87"
-description = "nsmBit stage-0 eBPF/XDP capture probe (Linux x86_64)"
+description = "nsmBit eBPF/XDP mirrored-traffic capture (Linux x86_64)"
 publish = false
 build = "src/build.rs"
 default-run = "nsmbit-probe"
+
+[[bin]]
+name = "nsmbit"
+path = "src/bin/nsmbit.rs"
 
 [[bin]]
 name = "nsmbit-probe"

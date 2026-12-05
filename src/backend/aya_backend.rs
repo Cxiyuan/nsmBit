@@ -22,15 +22,31 @@ pub struct AyaBackend {
     drops_map: PerCpuArray<MapData, u64>,
     ebpf: Ebpf,
     mode: Mode,
+    ring_buffer_bytes: u32,
 }
 
 impl AyaBackend {
     pub fn open(iface: &str, snaplen: u32) -> Result<Self, ProbeError> {
-        let mut ebpf = Ebpf::load(::aya::include_bytes_aligned!(concat!(
+        let object = ::aya::include_bytes_aligned!(concat!(
             env!("OUT_DIR"),
             "/xdp_capture.o"
-        )))
-        .map_err(map_ebpf_error)?;
+        ));
+        Self::open_with_object(iface, snaplen, object, RING_BUFFER_BYTES)
+    }
+
+    /// Opens the backend from a caller-supplied eBPF object.
+    ///
+    /// Stage 1 embeds several objects (one per ring-buffer capacity) in the
+    /// `nsmbit` binary and passes the selected one here. Keeping the bytes out
+    /// of the library means the stage-0 `nsmbit-probe` binary still contains
+    /// exactly one embedded eBPF object, as its end-to-end fixtures assume.
+    pub fn open_with_object(
+        iface: &str,
+        snaplen: u32,
+        object: &[u8],
+        ring_buffer_bytes: u32,
+    ) -> Result<Self, ProbeError> {
+        let mut ebpf = Ebpf::load(object).map_err(map_ebpf_error)?;
 
         {
             let map = ebpf
@@ -73,6 +89,7 @@ impl AyaBackend {
             drops_map,
             ebpf,
             mode,
+            ring_buffer_bytes,
         })
     }
 
@@ -81,7 +98,7 @@ impl AyaBackend {
     }
 
     pub fn ring_buffer_bytes(&self) -> u32 {
-        RING_BUFFER_BYTES
+        self.ring_buffer_bytes
     }
 
     /// Drains available records, then waits up to `timeout` for more.
@@ -150,7 +167,11 @@ impl AyaBackend {
 
     /// Detaches the XDP program. Dropping the backend afterwards closes the
     /// remaining file descriptors.
-    pub fn finish(mut self) -> Result<(), ProbeError> {
+    ///
+    /// Takes `&mut self` so setup-cleanup helpers that only hold a mutable
+    /// borrow can detach without taking ownership; `link_id` makes the call
+    /// idempotent.
+    pub fn finish(&mut self) -> Result<(), ProbeError> {
         if let Some(link_id) = self.link_id.take() {
             let program = self
                 .ebpf
