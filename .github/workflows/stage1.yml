@@ -2,6 +2,9 @@ name: Stage 1
 
 on:
   pull_request:
+    branches-ignore:
+      - engine-zeek
+      - engine-suricata
   push:
     branches:
       - main
