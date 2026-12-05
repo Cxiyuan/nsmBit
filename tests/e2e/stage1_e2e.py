@@ -27,8 +27,9 @@ Scenarios:
   duration     `--duration` stop: exit 0, reason=duration, valid empty pcapng.
   file-size    `--max-file-size` stop: exit 0, reason=file_size, file size is
                not exceeded and the peer still receives every original frame.
-  ring-sizes   64 MB and 256 MB ring buffers start, report the exact capacity
-               and capture a frame.
+  ring-sizes   64 MB and 128 MB ring buffers start, report the exact capacity
+               and capture a frame; the 128 MB capture stays below the 512 MiB
+               RSS hard limit, and 256 MB is rejected before startup (exit 2).
   ring-overflow
                SIGSTOP the consumer, fill the 64 MB ring with jumbo frames,
                resume and stop: kernel drops are counted and
@@ -112,7 +113,8 @@ IPV6_SRC_TEXT = "2001:db8::1"
 IPV6_DST_TEXT = "2001:db8::2"
 
 RING_64 = 64 * 1024 * 1024
-RING_256 = 256 * 1024 * 1024
+RING_128 = 128 * 1024 * 1024
+MEMORY_LIMIT_MIB = 512
 
 
 class Context:
@@ -1278,8 +1280,36 @@ def scenario_ring_sizes(context):
     capture = None
     try:
         topology.create()
+
+        # D-011: the ring buffer is capped at 128 MiB. 256MB must be rejected as
+        # a usage error (exit 2) before any XDP work, with no capture files.
+        rejected_output = context.art("ring-256mb.pcapng")
+        rejected = subprocess.run(
+            [
+                context.probe,
+                "capture",
+                "--iface", topology.host_if,
+                "--output", rejected_output,
+                "--ring-buffer", "256MB",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        rejected_combined = rejected.stdout + rejected.stderr
+        check(rejected.returncode == 2,
+              "256MB ring buffer exited {} (expected 2):\n{}".format(
+                  rejected.returncode, rejected_combined))
+        check("64MB" in rejected_combined and "128MB" in rejected_combined,
+              "256MB rejection does not name the 64MB default/128MB maximum:\n{}".format(
+                  rejected_combined))
+        check("maximum" in rejected_combined,
+              "256MB rejection does not explain the maximum:\n{}".format(
+                  rejected_combined))
+        assert_no_output_files(rejected_output, "ring 256MB rejection")
+
         results = []
-        for label, ring_bytes in (("64MB", RING_64), ("256MB", RING_256)):
+        for label, ring_bytes in (("64MB", RING_64), ("128MB", RING_128)):
             output = context.art("ring-{}.pcapng".format(label))
             payload = b"NSMBRING" + bytes(index & 0xFF for index in range(128))
             frame = local_ethernet_frame(CUSTOM_ETHERTYPE, payload)
@@ -1307,7 +1337,18 @@ def scenario_ring_sizes(context):
             fields = startup_fields(
                 capture, topology.host_if, 9000, ring_bytes
             )
+            # Measure RSS about one second after startup, once the ring is
+            # mapped and the capture loop is running. The product hard limit is
+            # 512 MiB, so the 128 MB ring must stay below it in reality rather
+            # than by construction.
+            time.sleep(1.0)
             rss_mib = process_rss_mib(capture.pid)
+            check(rss_mib is not None,
+                  "ring {}: VmRSS is unavailable for pid {}".format(
+                      label, capture.pid))
+            check(rss_mib < MEMORY_LIMIT_MIB,
+                  "ring {}: startup RSS {:.1f} MiB exceeds the {} MiB hard limit".format(
+                      label, rss_mib, MEMORY_LIMIT_MIB))
             send_raw_in_namespace(context, topology, frame_path)
             receiver_code = receiver.wait(60)
             check(receiver_code == 0,
@@ -1338,10 +1379,11 @@ def scenario_ring_sizes(context):
                 "ring": label,
                 "bytes": ring_bytes,
                 "startup_rss_mib": rss_mib,
+                "memory_limit_mib": MEMORY_LIMIT_MIB,
             })
             capture = None
             receiver = None
-        return {"cases": results}
+        return {"cases": results, "rejected_ring_256mb_exit": rejected.returncode}
     finally:
         if capture is not None:
             capture.stop()

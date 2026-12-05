@@ -195,7 +195,12 @@ def main():
                 "default: 10GB",
                 "default: 64MB",
                 "64MB",
-                "256MB",
+                "128MB",
+                "128 MiB maximum",
+                "SIZES",
+                "FILTER",
+                "EXIT CODES",
+                "LIMITS",
                 "20 GiB",
             ],
         )
@@ -258,6 +263,19 @@ def main():
                 expect_no_files=True,
                 output=output,
             )
+
+        # The 128 MiB ring-buffer cap is a product limit (D-011): 256MB is a
+        # usage error that must name the 64MB default/128MB maximum before any
+        # privileged work starts.
+        run_case(
+            "ring-buffer-256mb",
+            binary,
+            capture_arguments(output, ["--ring-buffer", "256MB"]),
+            2,
+            stderr_contains=["64MB", "128MB", "maximum"],
+            expect_no_files=True,
+            output=output,
+        )
 
         # Invalid filter expressions are usage errors and never start a capture.
         invalid_filters = [
@@ -358,7 +376,6 @@ def main():
             ("accepted-snaplen-65535", ["--snaplen", "65535"]),
             ("accepted-ring-64mb", ["--ring-buffer", "64MB"]),
             ("accepted-ring-128mb", ["--ring-buffer", "128MB"]),
-            ("accepted-ring-256mb", ["--ring-buffer", "256MB"]),
             ("accepted-ring-64mib", ["--ring-buffer", "64MiB"]),
             ("accepted-reserve-20gb", ["--reserve-size", "20GB"]),
             ("accepted-reserve-512mb", ["--reserve-size", "512MB"]),

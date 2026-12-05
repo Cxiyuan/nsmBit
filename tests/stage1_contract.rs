@@ -154,14 +154,18 @@ fn cli_defaults_match_the_documented_capture_contract() {
 
 #[test]
 fn cli_accepts_the_documented_units_and_ranges() {
-    for ring in ["64MB", "128MB", "256MB", "64MiB"] {
+    for (ring, expected_bytes) in [
+        ("64MB", 67_108_864u32),
+        ("128MB", 134_217_728u32),
+        ("64MiB", 67_108_864u32),
+    ] {
         let args = capture_args(
             capture_cli(&["--ring-buffer", ring]).expect("a supported ring buffer must parse"),
         );
-        assert!(matches!(
-            args.ring_buffer,
-            67_108_864 | 134_217_728 | 268_435_456
-        ));
+        assert_eq!(
+            args.ring_buffer, expected_bytes,
+            "--ring-buffer {ring} must resolve to {expected_bytes} bytes"
+        );
     }
 
     for size in ["10GB", "512MB", "65536", "10TiB"] {
@@ -230,10 +234,20 @@ fn cli_accepts_the_documented_units_and_ranges() {
 
 #[test]
 fn cli_rejects_unsupported_ring_buffer_sizes() {
-    for ring in ["32MB", "512MB", "64", "65MB", "1GB"] {
+    for ring in ["32MB", "256MB", "512MB", "64", "65MB", "1GB"] {
+        let error = match capture_cli(&["--ring-buffer", ring]) {
+            Ok(_) => panic!("--ring-buffer {ring} must be rejected; only 64/128 MiB exist"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.exit_code(),
+            2,
+            "--ring-buffer {ring} must be a usage error (exit 2)"
+        );
+        let message = error.to_string();
         assert!(
-            capture_cli(&["--ring-buffer", ring]).is_err(),
-            "--ring-buffer {ring} must be rejected; only 64/128/256 MiB exist"
+            message.contains("64MB") && message.contains("128MB"),
+            "--ring-buffer {ring} rejection must name the 64MB default and 128MB maximum: {message}"
         );
     }
 }
