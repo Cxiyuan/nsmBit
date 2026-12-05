@@ -5,7 +5,7 @@
 //! This module owns the numeric budgets from `02-功能规划.md` section 5:
 //!
 //! * memory hard limit 512 MiB (resident set is checked periodically);
-//! * ring buffer default 64 MiB, hard maximum 256 MiB;
+//! * ring buffer default 64 MiB, hard maximum 128 MiB;
 //! * capture duration default/hard maximum 1 hour;
 //! * single pcapng file default 10 GiB;
 //! * at least 20 GiB or 10% of the filesystem (whichever is larger) must stay
@@ -30,9 +30,6 @@ pub const MAX_DURATION_SECONDS: u64 = 3600;
 pub const DEFAULT_DURATION_SECONDS: u64 = 3600;
 pub const MAX_FILE_SIZE_BYTES_DEFAULT: u64 = 10 * 1024 * 1024 * 1024;
 pub const STATS_INTERVAL_SECONDS_DEFAULT: u64 = 5;
-
-/// Ring buffer capacities that have a pre-compiled eBPF object.
-pub const RING_BUFFER_128_BYTES: u32 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskSpace {

@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand};
 
 use super::limits::{
     parse_byte_size, DEFAULT_DURATION_SECONDS, MAX_DURATION_SECONDS, MAX_FILE_SIZE_BYTES_DEFAULT,
-    RING_BUFFER_128_BYTES, STATS_INTERVAL_SECONDS_DEFAULT,
+    STATS_INTERVAL_SECONDS_DEFAULT,
 };
 use crate::model::{DEFAULT_SNAPLEN, RING_BUFFER_BYTES_MAX, STAGE1_RING_BUFFER_BYTES};
 
@@ -42,7 +42,7 @@ EXIT CODES
   6  internal error (the program still tried to finalise files and metadata)
 
 LIMITS
-  memory 512 MiB, ring buffer 64 MiB default and 256 MiB maximum, capture
+  memory 512 MiB, ring buffer 64 MiB default and 128 MiB maximum, capture
   duration 1 hour maximum, single pcapng file 10 GiB default. At least 20 GiB
   or 10% of the output filesystem (whichever is larger) is kept free for the
   engine, frontend and system; stop safely when the reserve is reached.
@@ -66,6 +66,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Capture mirrored packets into a pcapng file (plus meta/stats sidecars).
+    #[command(after_help = AFTER_HELP)]
     Capture(CaptureArgs),
 }
 
@@ -115,7 +116,7 @@ pub struct CaptureArgs {
     #[arg(long, value_name = "PATH")]
     pub stats_json: Option<PathBuf>,
 
-    /// Ring buffer capacity: 64MB (default), 128MB or 256MB (maximum).
+    /// Ring buffer capacity: 64MB (default) or 128MB (maximum).
     #[arg(
         long,
         value_name = "SIZE",
@@ -176,21 +177,18 @@ fn parse_reserve_size(raw: &str) -> Result<u64, String> {
 }
 
 fn parse_ring_buffer(raw: &str) -> Result<u32, String> {
+    const MIB: u32 = 1024 * 1024;
+    let default_mb = STAGE1_RING_BUFFER_BYTES / MIB;
+    let max_mb = RING_BUFFER_BYTES_MAX / MIB;
+
     let bytes = parse_byte_size(raw)?;
-    let bytes = u32::try_from(bytes).map_err(|_| {
-        format!(
-            "ring buffer {raw:?} is too large; the maximum is {} bytes",
-            RING_BUFFER_BYTES_MAX
-        )
-    })?;
-    if bytes == STAGE1_RING_BUFFER_BYTES
-        || bytes == RING_BUFFER_128_BYTES
-        || bytes == RING_BUFFER_BYTES_MAX
-    {
+    let bytes = u32::try_from(bytes)
+        .map_err(|_| format!("ring buffer {raw:?} is too large; the maximum is {max_mb}MB"))?;
+    if bytes == STAGE1_RING_BUFFER_BYTES || bytes == RING_BUFFER_BYTES_MAX {
         Ok(bytes)
     } else {
         Err(format!(
-            "ring buffer must be 64MB (default), 128MB or 256MB (maximum); got {raw:?}"
+            "ring buffer must be {default_mb}MB (default) or {max_mb}MB (maximum); got {raw:?}"
         ))
     }
 }

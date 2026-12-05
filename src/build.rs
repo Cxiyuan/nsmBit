@@ -15,7 +15,7 @@ use std::process::Command;
 /// Ring-buffer capacities the stage-1 CLI can select. Each one is baked into a
 /// separate eBPF object because a BPF ring buffer's `max_entries` is fixed when
 /// the map is created. The stage-0 probe keeps using the plain object (8 MiB).
-const STAGE1_RING_BUFFER_SIZES: [u32; 3] = [67_108_864, 134_217_728, 268_435_456];
+const STAGE1_RING_BUFFER_SIZES: [u32; 2] = [67_108_864, 134_217_728];
 
 fn main() {
     println!("cargo:rerun-if-changed=src/ebpf/xdp_capture.c");

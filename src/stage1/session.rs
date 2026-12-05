@@ -84,8 +84,8 @@ pub fn run(args: CaptureArgs, objects: &[RingBufferObject]) -> Result<i32, Probe
         .find(|candidate| candidate.bytes == config.ring_buffer_bytes)
         .ok_or_else(|| {
             usage(format!(
-                "no eBPF object was built for a {} ring buffer; supported sizes are 64MB, \
-                 128MB and 256MB",
+                "no eBPF object was built for a {} ring buffer; supported sizes are 64MB and \
+                 128MB",
                 limits::format_bytes(u64::from(config.ring_buffer_bytes))
             ))
         })?;

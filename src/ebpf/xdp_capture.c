@@ -35,7 +35,7 @@ typedef unsigned long long __u64;
  *   - 8 MiB  is the stage-0 probe default (kept byte-for-byte compatible with
  *            the committed contract tests);
  *   - 64 MiB is the stage-1 production default;
- *   - 128/256 MiB are the larger configurable sizes; 256 MiB is the hard cap.
+ *   - 128 MiB is the larger configurable size and the hard cap.
  *
  * RING_BUFFER_BYTES may be overridden with -D at compile time; the #ifndef
  * keeps the stage-0 object on its original 8 MiB default. */
@@ -43,7 +43,7 @@ typedef unsigned long long __u64;
 #define RING_BUFFER_BYTES 8388608
 #endif
 #define STAGE1_RING_BUFFER_BYTES 67108864
-#define RING_BUFFER_BYTES_MAX 268435456
+#define RING_BUFFER_BYTES_MAX 134217728
 
 /* bpf_ringbuf_reserve() requires a compile-time constant size
  * (ARG_CONST_ALLOC_SIZE_OR_ZERO). Two constant reservation sizes cover the
