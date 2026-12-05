@@ -1,0 +1,3 @@
+[submodule "capture"]
+	path = capture
+	url = https://github.com/Cxiyuan/nsmBit-capture.git

@@ -1,0 +1,45 @@
+name: Integration
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration-submodules:
+    name: integration-submodules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify submodule layout
+        run: |
+          set -euo pipefail
+          test -f capture/Cargo.toml
+          test -f capture/.github/workflows/ci.yml
+          test -f capture/.github/workflows/stage1.yml
+          echo "Submodule layout OK."
+
+      - name: Set up capture build environment
+        uses: ./capture/.github/actions/setup-probe-env
+
+      - name: Capture submodule smoke tests
+        working-directory: capture
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin nsmbit
+          cargo test --locked --test stage1_contract
