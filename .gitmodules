@@ -1,3 +1,6 @@
 [submodule "capture"]
 	path = capture
 	url = https://github.com/Cxiyuan/nsmBit-capture.git
+[submodule "engine-zeek"]
+	path = engine-zeek
+	url = https://github.com/Cxiyuan/nsmBit-engine-zeek.git
