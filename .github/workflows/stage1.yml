@@ -123,7 +123,14 @@ jobs:
       # default is max(20 GiB, 10%), which is larger than a hosted runner's free
       # space. The default reserve guard is verified separately in
       # stage1-limits on a controlled 16 MiB tmpfs.
-      - name: Run capture, pcapng, meta/stats and signal scenarios
+      #
+      # shutdown-failures injects real write failures (symlink/directory stats
+      # path, ENOSPC tmpfs for start, append-only stats file for stop, rename
+      # blocked by a directory) to prove a failed journal create/start/stop or
+      # pcapng finalisation is never reported as success: exit 5, terminal
+      # meta, kept .partial. It runs in this job so the required check names do
+      # not change.
+      - name: Run capture, pcapng, meta/stats, signal and shutdown-failure scenarios
         run: |
           set -o pipefail
           umask 077
@@ -134,6 +141,7 @@ jobs:
             --scenario pcapng \
             --scenario meta-stats \
             --scenario signals \
+            --scenario shutdown-failures \
             --os-label "${{ matrix.os }}" 2>&1 | tee "stage1-capture-${{ matrix.os }}.log"
 
       - name: Upload stage-1 capture evidence

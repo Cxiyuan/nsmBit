@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime};
 use clap::Parser;
 use nsmbit_probe::model::Mode;
 use nsmbit_probe::model::{kernel_supports_xdp_load_bytes, parse_kernel_major_minor};
+use nsmbit_probe::pcapng::PcapNgWriter;
 use nsmbit_probe::stage1::cli::{CaptureArgs, Cli, Command};
 use nsmbit_probe::stage1::filter::PacketFilter;
 use nsmbit_probe::stage1::journal::StatsJournal;
@@ -716,6 +717,11 @@ fn meta_moves_from_running_to_finished_with_the_schema_v1_fields() {
         serde_json::from_slice(&std::fs::read(&info.meta_path).expect("meta exists"))
             .expect("running meta is valid JSON");
     assert_eq!(running["schema_version"], SCHEMA_VERSION);
+    assert_eq!(
+        running["tool_version"],
+        env!("CARGO_PKG_VERSION"),
+        "meta.tool_version must match the binary (02 §4.2)"
+    );
     assert_eq!(running["status"], "running");
     assert_eq!(running["exit_reason"], Value::Null);
     assert_eq!(running["end_time_utc"], Value::Null);
@@ -745,6 +751,11 @@ fn meta_moves_from_running_to_finished_with_the_schema_v1_fields() {
         serde_json::from_slice(&std::fs::read(&info.meta_path).expect("meta exists"))
             .expect("final meta is valid JSON");
     assert_eq!(finished["schema_version"], SCHEMA_VERSION);
+    assert_eq!(
+        finished["tool_version"],
+        env!("CARGO_PKG_VERSION"),
+        "meta.tool_version must match the binary (02 §4.2)"
+    );
     assert_eq!(finished["status"], "finished");
     assert_eq!(finished["exit_reason"], "duration");
     assert_eq!(finished["error"], Value::Null);
@@ -853,4 +864,114 @@ fn stats_journal_error_event_precedes_stop_and_carries_a_human_message() {
     assert_eq!(events[2]["exit_reason"], "error");
 
     std::fs::remove_file(&path).expect("temporary journal is removed");
+}
+
+#[test]
+fn stats_journal_creation_failure_is_a_five_io_error_and_leaves_the_target_alone() {
+    let target = temp_path("journal-target.jsonl");
+    std::fs::write(&target, b"keep me\n").expect("target is written");
+    let link = temp_path("journal-link.jsonl");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink is created");
+
+    let error = StatsJournal::create(&link, "01234567-89ab-4cde-8f01-23456789abcd")
+        .err()
+        .expect("a symlink must not be followed");
+    assert_eq!(error.exit_code(), 5, "a stats path failure is an I/O error (exit 5)");
+    assert!(
+        error.to_string().contains("cannot create stats event file"),
+        "the error must name the stats file: {error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("target is readable"),
+        "keep me\n",
+        "O_NOFOLLOW must not truncate the symlink target"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("the symlink still exists")
+            .file_type()
+            .is_symlink(),
+        "the symlink must be left in place"
+    );
+
+    let directory = temp_path("journal-dir.jsonl");
+    std::fs::create_dir(&directory).expect("stats directory is created");
+    let error = StatsJournal::create(&directory, "01234567-89ab-4cde-8f01-23456789abcd")
+        .err()
+        .expect("a directory is not a stats file");
+    assert_eq!(error.exit_code(), 5);
+    assert!(
+        error.to_string().contains("cannot create stats event file"),
+        "the error must name the stats file: {error}"
+    );
+    assert!(directory.is_dir(), "the stats directory must be left in place");
+
+    std::fs::remove_file(&link).expect("symlink is removed");
+    std::fs::remove_file(&target).expect("target is removed");
+    std::fs::remove_dir(&directory).expect("directory is removed");
+}
+
+#[test]
+fn pcapng_finalisation_failure_keeps_the_partial_file_and_its_captured_data() {
+    let final_path = temp_path("finish-fail.pcapng");
+    let mut writer = PcapNgWriter::create(&final_path, "mirror0", 9000, "0.1.0")
+        .expect("pcapng file is created");
+    let payload = [0xABu8; 64];
+    writer
+        .write_packet(1_700_000_000_000_000_000, payload.len() as u32, &payload)
+        .expect("one packet is written");
+    let expected_bytes = writer.written_bytes();
+    assert!(expected_bytes > 0, "the writer must count its bytes");
+
+    // A directory at the final path makes rename(2) fail with EISDIR; this is
+    // the same I/O class as a rename failing during finalisation.
+    std::fs::create_dir(&final_path).expect("the final path is blocked by a directory");
+    let error = writer
+        .finish()
+        .err()
+        .expect("finalisation must fail when the rename target is a directory");
+    assert_eq!(error.exit_code(), 5, "an I/O finalisation failure must keep exit code 5");
+    let message = error.to_string();
+    assert!(
+        message.contains("capture file finalisation failed"),
+        "the error must explain the failed finalisation: {message}"
+    );
+    assert!(
+        message.contains("kept in the partial file"),
+        "the error must say the captured data was kept: {message}"
+    );
+
+    let parent = final_path.parent().expect("the temp path has a parent");
+    let prefix = format!("{}.partial.", final_path.display());
+    let partials: Vec<PathBuf> = std::fs::read_dir(parent)
+        .expect("the temporary directory is readable")
+        .map(|entry| entry.expect("the directory entry is readable").path())
+        .filter(|path| path.to_string_lossy().starts_with(&prefix))
+        .collect();
+    assert_eq!(
+        partials.len(),
+        1,
+        "exactly one kept partial file is expected: {partials:?}"
+    );
+    let partial = &partials[0];
+    assert!(
+        message.contains(&partial.display().to_string()),
+        "the error must name the kept partial file {}: {message}",
+        partial.display()
+    );
+    let metadata = std::fs::metadata(partial).expect("the partial file survives");
+    assert_eq!(
+        metadata.len(),
+        expected_bytes,
+        "the kept partial file must hold every flushed byte"
+    );
+    assert_eq!(
+        metadata.permissions().mode() & 0o777,
+        0o600,
+        "the kept partial file stays owner-only"
+    );
+    assert!(final_path.is_dir(), "nothing may be published at the final path");
+
+    std::fs::remove_dir(&final_path).expect("the blocking directory is removed");
+    std::fs::remove_file(partial).expect("the partial file is removed");
 }

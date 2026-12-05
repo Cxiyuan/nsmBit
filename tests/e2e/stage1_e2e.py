@@ -45,12 +45,18 @@ Scenarios:
   throughput   functional throughput record only (pps/captured/drops) on veth.
                Non-representative of 1G or a real NIC; no pass threshold and no
                gate.
+  shutdown-failures
+               journal create/start/stop failures and pcapng finalisation
+               failures: exit codes, a terminal `.meta.json` (never a stale
+               running marker), no half files, and a kept `.partial` pcapng
+               that still parses.
 
 There is no skip path. Failures leave their logs and evidence in the artifact
 directory.
 """
 
 import argparse
+import errno
 import glob
 import json
 import os
@@ -116,6 +122,13 @@ RING_64 = 64 * 1024 * 1024
 RING_128 = 128 * 1024 * 1024
 MEMORY_LIMIT_MIB = 512
 
+# Filled from `nsmbit --version` in main(); the `.meta.json` contract (02 §4.2)
+# requires the field to match the binary that wrote it.
+TOOL_VERSION = None
+EXIT_REASONS = (
+    "completed", "signal", "duration", "file_size", "disk_full", "error",
+)
+
 
 class Context:
     def __init__(self, args):
@@ -177,6 +190,23 @@ def start_capture(context, iface, output, log_name, **kwargs):
     return capture
 
 
+def probe_tool_version(binary):
+    """Returns the version the binary reports, as written to meta.tool_version."""
+    result = subprocess.run(
+        [binary, "--version"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    check(result.returncode == 0,
+          "{} --version exited {}:\n{}".format(
+              binary, result.returncode, result.stdout))
+    match = re.search(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b", result.stdout)
+    check(match is not None,
+          "cannot parse the tool version from {!r}".format(result.stdout))
+    return match.group(1)
+
+
 def startup_fields(capture, iface, snaplen, ring_buffer_bytes, expect_promisc=True):
     startup = capture.wait_startup(30)
     fields = parse_fields(startup)
@@ -204,10 +234,15 @@ def startup_fields(capture, iface, snaplen, ring_buffer_bytes, expect_promisc=Tr
               "startup promisc is {!r}, expected on: {}".format(
                   fields.get("promisc"), startup))
     if fields.get("mode") == "generic":
+        # FP-1.7 / 02 §6: generic mode must warn in the exact terms an operator
+        # can search for, not just contain the words "generic" and "warning".
         log = capture.log().lower()
-        check("generic" in log and "warning" in log,
-              "generic mode did not print a performance warning:\n{}".format(
+        check("generic (skb) mode" in log,
+              "generic mode warning does not name generic (SKB) mode:\n{}".format(
                   capture.log()))
+        check("throughput is lower than native mode" in log,
+              "generic mode warning does not state that throughput is lower than "
+              "native mode:\n{}".format(capture.log()))
     return fields
 
 
@@ -290,6 +325,11 @@ def assert_final_meta(path, expected_packets, expected_exit, mode, iface,
     meta = read_json(path)
     check(meta.get("schema_version") == "1",
           "meta schema_version is {!r}".format(meta.get("schema_version")))
+    check(TOOL_VERSION is not None,
+          "internal error: the expected tool version was not initialised")
+    check(meta.get("tool_version") == TOOL_VERSION,
+          "meta tool_version is {!r}, expected {!r} from --version (02 §4.2)".format(
+              meta.get("tool_version"), TOOL_VERSION))
     check(meta.get("status") == "finished",
           "meta status is {!r}, expected finished".format(meta.get("status")))
     check(meta.get("exit_reason") == expected_exit,
@@ -418,6 +458,105 @@ def assert_clean_interface(topology, label):
     check(not promisc_enabled(topology.host_if),
           "{}: promisc was not restored after exit".format(label))
     assert_xdp_detached(topology.host_if, label)
+
+
+def save_text(path, text):
+    write_bytes(path, text.encode("utf-8"))
+
+
+def mount_tmpfs(size):
+    mount_dir = tempfile.mkdtemp(prefix="nsmbit-shutdown-", dir="/tmp")
+    run(["mount", "-t", "tmpfs", "-o", "size={}".format(size), "tmpfs", mount_dir])
+    os.chmod(mount_dir, 0o700)
+    return mount_dir
+
+
+def unmount_tmpfs(mount_dir):
+    run_quiet(["umount", mount_dir])
+    shutil.rmtree(mount_dir, ignore_errors=True)
+
+
+def fill_filesystem(path, label):
+    """Writes a filler file until the filesystem reports ENOSPC.
+
+    The caller then knows every later write on that filesystem fails with
+    ENOSPC, which is how a journal write failure is injected without mocking
+    the process under test.
+    """
+    filler_path = os.path.join(path, "filler.bin")
+    descriptor = os.open(filler_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    chunk = b"\0" * 4096
+    written = 0
+    try:
+        while True:
+            try:
+                count = os.write(descriptor, chunk)
+            except OSError as error:
+                if error.errno != errno.ENOSPC:
+                    raise
+                break
+            if count <= 0:
+                raise Failure("{} filler write made no progress".format(label))
+            written += count
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    space = os.statvfs(path)
+    free = space.f_bavail * space.f_frsize
+    check(free == 0,
+          "{} filler left {} free bytes, so the injected write failure would "
+          "not happen".format(label, free))
+    return written
+
+
+def assert_terminal_abort_meta(path, message_needle, label, iface):
+    """A setup failure after write_running must leave a terminal meta or none.
+
+    `abort_setup` paths publish `status=finished`, `exit_reason=error` with the
+    real message; if that write itself fails the stale running marker is
+    removed. Either way a dead process must not leave `status=running`.
+    """
+    check(os.path.exists(path),
+          "{}: terminal .meta.json is missing; a dead process must not leave a "
+          "running marker behind".format(label))
+    meta = read_json(path)
+    mode = meta.get("xdp_mode")
+    check(mode in ("native", "generic"),
+          "{}: meta xdp_mode is {!r}".format(label, mode))
+    meta = assert_final_meta(
+        path, 0, "error", mode, iface, expected_drops=0, expect_error=True,
+    )
+    error = meta.get("error") or ""
+    check(message_needle in error,
+          "{}: meta error does not contain {!r}: {!r}".format(
+              label, message_needle, error))
+    return meta
+
+
+def assert_terminal_meta(path, label):
+    """Terminal (never running) meta for a shutdown-write failure.
+
+    The exact exit_reason is recorded by the caller: the implementation writes
+    the final meta before `journal.stop`, so the reason names how capture
+    stopped, while the process still exits non-zero for the write failure.
+    """
+    check(os.path.exists(path), "{}: .meta.json is missing".format(label))
+    meta = read_json(path)
+    check(meta.get("schema_version") == "1",
+          "{}: meta schema_version is {!r}".format(label, meta.get("schema_version")))
+    check(TOOL_VERSION is not None and meta.get("tool_version") == TOOL_VERSION,
+          "{}: meta tool_version is {!r}, expected {!r}".format(
+              label, meta.get("tool_version"), TOOL_VERSION))
+    check(meta.get("status") == "finished",
+          "{}: meta status is {!r}, expected finished (never running after exit)".format(
+              label, meta.get("status")))
+    check(meta.get("exit_reason") in EXIT_REASONS,
+          "{}: meta exit_reason is {!r}, not a schema v1 value".format(
+              label, meta.get("exit_reason")))
+    check(isinstance(meta.get("stats"), dict),
+          "{}: meta stats is not an object".format(label))
+    assert_file_mode(path, 0o600, "metadata")
+    return meta
 
 
 def run_engine_mock(context, session_meta, stats_path, iface, mode, exit_reason,
@@ -1880,6 +2019,318 @@ def scenario_throughput(context):
         topology.destroy()
 
 
+def scenario_shutdown_failures(context):
+    """P2 regression: setup/journal/finalisation failures are never hidden.
+
+    Covers the three audit P2 findings on PR #6:
+      P2-1  a failed `StatsJournal::create()`/`start()` after the running meta
+            was published must leave a terminal meta (or none), never running;
+      P2-2  a failed `journal.stop()` is a write failure: exit 5, not exit 0
+            with a missing stop event;
+      P2-3  a failed `PcapNgWriter::finish()` keeps the `.partial` pcapng with
+            the captured data and names it in the error, exit 5 for I/O.
+
+    Write failures are injected with real filesystem errors (symlink, directory,
+    ENOSPC on a tmpfs, an append-only inode, a directory blocking the rename),
+    not by mocking the process under test. The journal `stop` case marks the
+    live stats file append-only after startup, so every later write through the
+    already-open descriptor fails with EPERM before the `stop` event is written.
+    """
+    topology = VethTopology(context, "s1", mtu=1500)
+    capture = None
+    mount_dir = None
+    append_only_stats = None
+    results = {}
+    try:
+        topology.create()
+
+        def no_half_files(output, label):
+            check(not os.path.exists(output),
+                  "{}: a failed start must not publish the final pcapng {}".format(
+                      label, output))
+            partials = glob.glob(output + ".partial.*")
+            check(not partials,
+                  "{}: a failed start left partial pcapng files {}".format(
+                      label, partials))
+
+        # ---------------------------------------------------------------
+        # P2-1a: StatsJournal::create() fails on an O_NOFOLLOW symlink.
+        # ---------------------------------------------------------------
+        create_output = context.art("journal-create-fail.pcapng")
+        create_stats = context.art("journal-create-fail.stats.jsonl")
+        create_target = context.art("journal-create-fail.target")
+        write_bytes(create_target, b"do-not-follow-or-truncate\n")
+        if os.path.lexists(create_stats):
+            os.unlink(create_stats)
+        os.symlink(create_target, create_stats)
+        result = run(
+            [context.probe, "capture"]
+            + capture_arguments(
+                topology.host_if, create_output, 2, stats_json=create_stats,
+            ),
+            check=False,
+        )
+        save_text(context.art("journal-create-fail.log"), result.stdout)
+        check(result.returncode == 5,
+              "journal create failure exited {}, expected 5:\n{}".format(
+                  result.returncode, result.stdout))
+        check("cannot create stats event file" in result.stdout,
+              "journal create failure does not name the stats file:\n{}".format(
+                  result.stdout))
+        assert_terminal_abort_meta(
+            meta_path(create_output), "cannot create stats event file",
+            "journal-create-fail", topology.host_if,
+        )
+        no_half_files(create_output, "journal-create-fail")
+        check(os.path.islink(create_stats),
+              "O_NOFOLLOW must not replace the symlink {}".format(create_stats))
+        check(read_text(create_target) == "do-not-follow-or-truncate\n",
+              "the symlink target was truncated by the stats writer")
+        assert_clean_interface(topology, "journal-create-fail")
+        results["journal_create_symlink_exit"] = result.returncode
+
+        # ---------------------------------------------------------------
+        # P2-1b: StatsJournal::create() fails on a directory path (EISDIR).
+        # ---------------------------------------------------------------
+        dir_output = context.art("journal-create-dir.pcapng")
+        dir_stats = context.art("journal-create-dir.stats.jsonl")
+        if os.path.isdir(dir_stats):
+            shutil.rmtree(dir_stats)
+        os.makedirs(dir_stats, 0o700)
+        result = run(
+            [context.probe, "capture"]
+            + capture_arguments(
+                topology.host_if, dir_output, 2, stats_json=dir_stats,
+            ),
+            check=False,
+        )
+        save_text(context.art("journal-create-dir.log"), result.stdout)
+        check(result.returncode == 5,
+              "journal create (directory) failure exited {}, expected 5:\n{}".format(
+                  result.returncode, result.stdout))
+        check("cannot create stats event file" in result.stdout,
+              "journal create (directory) failure does not name the stats file:\n{}".format(
+                  result.stdout))
+        assert_terminal_abort_meta(
+            meta_path(dir_output), "cannot create stats event file",
+            "journal-create-dir", topology.host_if,
+        )
+        no_half_files(dir_output, "journal-create-dir")
+        check(os.path.isdir(dir_stats),
+              "the stats path directory must be left in place: {}".format(dir_stats))
+        assert_clean_interface(topology, "journal-create-dir")
+        results["journal_create_directory_exit"] = result.returncode
+
+        # ---------------------------------------------------------------
+        # P2-1c: journal.start() fails (ENOSPC on a full tmpfs). The stats
+        # file is pre-created so create() succeeds and only start() fails.
+        # ---------------------------------------------------------------
+        mount_dir = mount_tmpfs("1m")
+        start_stats = os.path.join(mount_dir, "stats.jsonl")
+        descriptor = os.open(
+            start_stats, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+        )
+        os.close(descriptor)
+        fill_filesystem(mount_dir, "journal-start-fail")
+        start_output = context.art("journal-start-fail.pcapng")
+        result = run(
+            [context.probe, "capture"]
+            + capture_arguments(
+                topology.host_if, start_output, 2, stats_json=start_stats,
+            ),
+            check=False,
+        )
+        save_text(context.art("journal-start-fail.log"), result.stdout)
+        check(result.returncode == 5,
+              "journal start failure exited {}, expected 5:\n{}".format(
+                  result.returncode, result.stdout))
+        check("cannot append to stats event file" in result.stdout,
+              "journal start failure does not name the stats file:\n{}".format(
+                  result.stdout))
+        check("No space left on device" in result.stdout,
+              "journal start failure did not come from the full tmpfs:\n{}".format(
+                  result.stdout))
+        assert_terminal_abort_meta(
+            meta_path(start_output), "cannot append to stats event file",
+            "journal-start-fail", topology.host_if,
+        )
+        no_half_files(start_output, "journal-start-fail")
+        check(not os.path.exists(start_output + ".stats.jsonl"),
+              "journal start failure left the default stats file behind")
+        check(not os.path.exists(start_stats),
+              "journal start failure left the custom stats file behind: {}".format(
+                  start_stats))
+        assert_clean_interface(topology, "journal-start-fail")
+        results["journal_start_fail_exit"] = result.returncode
+        unmount_tmpfs(mount_dir)
+        mount_dir = None
+
+        # ---------------------------------------------------------------
+        # P2-2: journal.stop() fails after a successful start. The capture
+        # must exit 5, not 0-without-stop. The final meta is still terminal.
+        # The stats file is marked append-only after the start event, so the
+        # journal's already-open descriptor cannot write the stop event and the
+        # kernel returns EPERM instead of silently succeeding.
+        # ---------------------------------------------------------------
+        check(shutil.which("chattr") is not None,
+              "chattr (e2fsprogs) is required to inject the stats write failure")
+        stop_stats = context.art("journal-stop-fail.stats.jsonl")
+        stop_output = context.art("journal-stop-fail.pcapng")
+        capture = start_capture(
+            context, topology.host_if, stop_output, "journal-stop-fail.log",
+            duration=30, stats_json=stop_stats, stats_interval=300,
+        )
+        stop_fields = startup_fields(
+            capture, topology.host_if, 9000, RING_64,
+        )
+
+        def journal_started():
+            if not os.path.exists(stop_stats):
+                return False
+            events = read_events(stop_stats, tolerant=True)
+            return bool(events) and events[0].get("event") == "start"
+
+        wait_until(journal_started, 15, "stats journal start event")
+        run(["chattr", "+a", stop_stats])
+        append_only_stats = stop_stats
+        try:
+            os.open(stop_stats, os.O_WRONLY)
+        except OSError as error:
+            check(error.errno == errno.EPERM,
+                  "marking the stats file append-only produced errno {}, "
+                  "expected EPERM".format(error.errno))
+        else:
+            raise Failure(
+                "chattr +a did not block writes through a fresh descriptor; the "
+                "journal stop failure would not be injected"
+            )
+        capture.send_signal(signal.SIGTERM)
+        stop_code = capture.wait(30)
+        stop_log = capture.log()
+        check(stop_code == 5,
+              "journal stop failure exited {}, expected 5:\n{}".format(
+                  stop_code, stop_log))
+        check("cannot append to stats event file" in stop_log,
+              "journal stop failure does not report the failed write:\n{}".format(
+                  stop_log))
+        check("Operation not permitted" in stop_log,
+              "journal stop failure did not come from the append-only stats file:\n{}".format(
+                  stop_log))
+        stop_summary = summary_from_log(stop_log)
+        check(stop_summary is not None,
+              "journal stop failure has no capture_complete summary:\n{}".format(
+                  stop_log))
+        check(stop_summary.get("reason") == "error",
+              "journal stop failure reason is {!r}, expected error:\n{}".format(
+                  stop_summary.get("reason"), stop_log))
+        stop_events = read_events(stop_stats, tolerant=True)
+        check(stop_events and stop_events[0].get("event") == "start",
+              "journal stop failure lost the start event: {}".format(stop_events))
+        check(not any(event.get("event") == "stop" for event in stop_events),
+              "a stop event exists even though journal.stop() reported failure: "
+              "{}".format(stop_events))
+        stop_meta = assert_terminal_meta(
+            meta_path(stop_output), "journal-stop-fail",
+        )
+        check(os.path.isfile(stop_output),
+              "the pcapng was not published even though only the journal "
+              "shutdown write failed")
+        stop_info = parse_pcapng(stop_output)
+        check(len(stop_info["packets"]) == 0,
+              "journal stop failure pcapng has {} unexpected packets".format(
+                  len(stop_info["packets"])))
+        assert_file_mode(stop_output, 0o600, "journal-stop-fail pcapng")
+        check(stop_meta.get("xdp_mode") == stop_fields["mode"],
+              "journal stop failure meta xdp_mode is {!r}, expected {!r}".format(
+                  stop_meta.get("xdp_mode"), stop_fields["mode"]))
+        assert_clean_interface(topology, "journal-stop-fail")
+        results["journal_stop_fail_exit"] = stop_code
+        results["journal_stop_fail_meta_exit_reason"] = stop_meta.get("exit_reason")
+        capture = None
+
+        # ---------------------------------------------------------------
+        # P2-3: PcapNgWriter::finish() fails because the final path becomes a
+        # directory. The captured data must survive in the .partial file and
+        # the error must name it; the exit code stays 5 (I/O).
+        # ---------------------------------------------------------------
+        finish_output = context.art("pcapng-finish-fail.pcapng")
+        capture = start_capture(
+            context, topology.host_if, finish_output, "pcapng-finish-fail.log",
+            duration=30, stats_interval=1,
+        )
+        finish_fields = startup_fields(
+            capture, topology.host_if, 9000, RING_64,
+        )
+        os.makedirs(finish_output, 0o700)
+        run(
+            [
+                "ip", "netns", "exec", topology.ns, sys.executable, NET_HELPER,
+                "send-udp", "--src", NS_IP, "--dst", HOST_IP,
+                "--port", str(UDP_PORT), "--count", "5", "--payload-len", "64",
+            ]
+        )
+        wait_for_stats_packets(capture, 5, 20)
+        capture.send_signal(signal.SIGTERM)
+        finish_code = capture.wait(30)
+        finish_log = capture.log()
+        check(finish_code == 5,
+              "pcapng finalisation failure exited {}, expected 5:\n{}".format(
+                  finish_code, finish_log))
+        check("capture file finalisation failed" in finish_log,
+              "pcapng finalisation failure does not explain the failure:\n{}".format(
+                  finish_log))
+        check("kept in the partial file" in finish_log,
+              "pcapng finalisation failure does not say the partial file was "
+              "kept:\n{}".format(finish_log))
+        finish_summary = summary_from_log(finish_log)
+        check(finish_summary is not None and finish_summary.get("reason") == "error",
+              "pcapng finalisation failure summary is not reason=error:\n{}".format(
+                  finish_log))
+        partials = glob.glob(finish_output + ".partial.*")
+        check(len(partials) == 1,
+              "pcapng finalisation failure kept {} partial files, expected "
+              "exactly one: {}".format(len(partials), partials))
+        partial = partials[0]
+        check(partial in finish_log,
+              "the error output does not name the kept partial file {}:\n{}".format(
+                  partial, finish_log))
+        assert_file_mode(partial, 0o600, "kept partial pcapng")
+        partial_info = parse_pcapng(partial)
+        check(len(partial_info["packets"]) == 5,
+              "the kept partial file has {} packets, expected the 5 captured "
+              "before the failed finalisation".format(
+                  len(partial_info["packets"])))
+        check(os.path.isdir(finish_output),
+              "the failed finalisation replaced the blocking directory")
+        check(not os.path.isfile(finish_output),
+              "the failed finalisation was published as a pcapng")
+        finish_meta = assert_final_meta(
+            meta_path(finish_output), 5, "error", finish_fields["mode"],
+            topology.host_if, expected_drops=0, expect_error=True,
+        )
+        finish_error = finish_meta.get("error") or ""
+        check(partial in finish_error,
+              "meta error does not name the kept partial file {}: {!r}".format(
+                  partial, finish_error))
+        assert_clean_interface(topology, "pcapng-finish-fail")
+        results["pcapng_finish_fail_exit"] = finish_code
+        results["pcapng_finish_fail_partial"] = partial
+        results["pcapng_finish_fail_partial_packets"] = len(partial_info["packets"])
+        capture = None
+
+        return results
+    finally:
+        if capture is not None:
+            capture.stop()
+        if append_only_stats is not None and os.path.exists(append_only_stats):
+            # Clear the injected attribute so evidence and workspace cleanup
+            # (rm -rf / artifact upload) behave normally.
+            run_quiet(["chattr", "-a", append_only_stats])
+        topology.destroy()
+        if mount_dir is not None:
+            unmount_tmpfs(mount_dir)
+
+
 SCENARIOS = {
     "basic": scenario_basic,
     "filters": scenario_filters,
@@ -1894,6 +2345,7 @@ SCENARIOS = {
     "disk-reserve": scenario_disk_reserve,
     "rss-guard": scenario_rss_guard,
     "throughput": scenario_throughput,
+    "shutdown-failures": scenario_shutdown_failures,
 }
 
 
@@ -1924,12 +2376,14 @@ def main():
     os.makedirs(args.artifacts, mode=0o700, exist_ok=True)
     os.chmod(args.artifacts, 0o700)
     context = Context(args)
+    global TOOL_VERSION
+    TOOL_VERSION = probe_tool_version(context.probe)
     base.prepare_host()
 
     scenarios = args.scenarios or [
         "basic", "filters", "pcapng", "meta-stats", "signals",
         "duration", "file-size", "ring-sizes", "ring-overflow",
-        "disk-reserve", "rss-guard", "throughput",
+        "disk-reserve", "rss-guard", "throughput", "shutdown-failures",
     ]
     results = []
     for name in scenarios:
