@@ -27,10 +27,7 @@ pub struct AyaBackend {
 
 impl AyaBackend {
     pub fn open(iface: &str, snaplen: u32) -> Result<Self, ProbeError> {
-        let object = ::aya::include_bytes_aligned!(concat!(
-            env!("OUT_DIR"),
-            "/xdp_capture.o"
-        ));
+        let object = ::aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/xdp_capture.o"));
         Self::open_with_object(iface, snaplen, object, RING_BUFFER_BYTES)
     }
 

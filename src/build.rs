@@ -60,7 +60,9 @@ fn main() {
          RING_BUFFER_BYTES_MAX ({ring_buffer_bytes_max})"
     );
     assert!(
-        STAGE1_RING_BUFFER_SIZES.iter().all(|size| *size <= ring_buffer_bytes_max),
+        STAGE1_RING_BUFFER_SIZES
+            .iter()
+            .all(|size| *size <= ring_buffer_bytes_max),
         "a compiled stage-1 ring buffer size exceeds RING_BUFFER_BYTES_MAX"
     );
 

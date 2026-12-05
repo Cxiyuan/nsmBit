@@ -72,7 +72,10 @@ impl SessionInfo {
         exit_reason: &str,
         error: Option<&str>,
     ) -> Result<(), ProbeError> {
-        let duration = end.duration_since(start).unwrap_or(Duration::ZERO).as_secs();
+        let duration = end
+            .duration_since(start)
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
         self.write(&self.render(stats, start, Some(end), duration, Some(exit_reason), error))
     }
     fn render(
@@ -129,10 +132,8 @@ impl SessionInfo {
 /// Writes `bytes` plus a trailing newline to `path` via a 0600 temporary file
 /// and an atomic rename, so readers never observe a partial document.
 pub fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<(), ProbeError> {
-    let (mut file, temp_path) =
-        crate::private_file::create_private_temp(path).map_err(|error| {
-            io_error(format!("cannot create {}: {error}", path.display()))
-        })?;
+    let (mut file, temp_path) = crate::private_file::create_private_temp(path)
+        .map_err(|error| io_error(format!("cannot create {}: {error}", path.display())))?;
 
     let write_result = file
         .write_all(bytes)
@@ -143,11 +144,17 @@ pub fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<(), ProbeError> {
 
     if let Err(error) = write_result {
         let _ = std::fs::remove_file(&temp_path);
-        return Err(io_error(format!("cannot write {}: {error}", path.display())));
+        return Err(io_error(format!(
+            "cannot write {}: {error}",
+            path.display()
+        )));
     }
 
     std::fs::rename(&temp_path, path).map_err(|error| {
         let _ = std::fs::remove_file(&temp_path);
-        io_error(format!("cannot move metadata into place at {}: {error}", path.display()))
+        io_error(format!(
+            "cannot move metadata into place at {}: {error}",
+            path.display()
+        ))
     })
 }

@@ -245,13 +245,17 @@ impl fmt::Display for PacketFilter {
 
 fn parse_ip(key: &str, value: &str) -> Result<IpAddr, ProbeError> {
     value.parse::<IpAddr>().map_err(|_| {
-        usage(format!("--filter {key}={value:?} is not a valid IPv4 or IPv6 address"))
+        usage(format!(
+            "--filter {key}={value:?} is not a valid IPv4 or IPv6 address"
+        ))
     })
 }
 
 fn parse_port(key: &str, value: &str) -> Result<u16, ProbeError> {
     value.parse::<u16>().map_err(|_| {
-        usage(format!("--filter {key}={value:?} must be a port between 0 and 65535"))
+        usage(format!(
+            "--filter {key}={value:?} must be a port between 0 and 65535"
+        ))
     })
 }
 

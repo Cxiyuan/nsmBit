@@ -139,7 +139,9 @@ fn build_config(args: CaptureArgs) -> Result<Config, ProbeError> {
     }
 
     if args.output.file_name().is_none() {
-        return Err(usage("--output must name a file, for example /var/tmp/mirror0.pcapng"));
+        return Err(usage(
+            "--output must name a file, for example /var/tmp/mirror0.pcapng",
+        ));
     }
     if args.output.is_dir() {
         return Err(usage(format!(
@@ -317,7 +319,8 @@ fn run_session(
         None => None,
     };
     if let Some(error) = start_error {
-        journal = None;
+        // Close the journal before removing its file.
+        drop(journal);
         if let Some(path) = &config.stats_json {
             let _ = std::fs::remove_file(path);
         }
@@ -619,13 +622,7 @@ fn capture_loop(
     }
 }
 
-fn print_startup(
-    config: &Config,
-    ifindex: u32,
-    mode: Mode,
-    promisc: bool,
-    kernel_drops: &str,
-) {
+fn print_startup(config: &Config, ifindex: u32, mode: Mode, promisc: bool, kernel_drops: &str) {
     let kernel = sysinfo::kernel_info().release;
     let mtu = net::read_mtu(&config.iface)
         .map(|value| value.to_string())

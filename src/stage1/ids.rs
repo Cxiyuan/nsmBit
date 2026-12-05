@@ -47,9 +47,7 @@ fn fill_from_time(bytes: &mut [u8; 16]) {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let mut state = (nanos as u64)
-        ^ ((std::process::id() as u64) << 32)
-        ^ 0x9E37_79B9_7F4A_7C15;
+    let mut state = (nanos as u64) ^ ((std::process::id() as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15;
     for chunk in bytes.chunks_mut(8) {
         state ^= state << 13;
         state ^= state >> 7;
